@@ -1,0 +1,6 @@
+{
+  "name": "Sketch2Schema",
+  "description": "Convert hand-drawn Chen notation ER diagrams into verified PostgreSQL schemas with human-in-the-loop clarification, SQL approval, and autonomous self-repair.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
