@@ -1,0 +1,80 @@
+# Extension Compose file adding Person 2's n8n orchestrator and local Ollama runtime
+# alongside Person 3's docker-compose.yml (postgres + backend) without duplicating it.
+#
+# Usage (Dockerized Ollama, default):
+#   docker compose -f docker-compose.yml -f docker-compose.n8n.yml up --build
+#
+# Usage with native Apple Silicon macOS Ollama (recommended for M4 Metal GPU speed):
+#   ollama serve
+#   OLLAMA_BASE_URL=http://host.docker.internal:11434 \
+#     docker compose -f docker-compose.yml -f docker-compose.n8n.yml up -d postgres backend n8n
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: sketch2schema_ollama
+    restart: unless-stopped
+    # Internal Docker-network port only (not published to host 0.0.0.0:11434)
+    expose:
+      - "11434"
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-5m}
+      # Load one model at a time so vision + reasoning fit cleanly within 16 GB RAM
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
+    volumes:
+      - sketch2schema_ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  backend:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    container_name: sketch2schema_n8n
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      - "${N8N_HOST_PORT:-5678}:5678"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      N8N_HOST: 0.0.0.0
+      N8N_PORT: 5678
+      N8N_PROTOCOL: http
+      WEBHOOK_URL: ${WEBHOOK_URL:-http://localhost:5678}
+      BACKEND_URL: http://backend:8000
+      N8N_DEFAULT_CORS: "true"
+      WEBHOOK_CORS_ALLOWED_ORIGINS: ${WEBHOOK_CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173}
+      WEBHOOK_CORS_ALLOWED_METHODS: GET,POST,OPTIONS
+      WEBHOOK_CORS_ALLOWED_HEADERS: Content-Type,Accept,Authorization
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      # Local Ollama defaults (override OLLAMA_BASE_URL=http://host.docker.internal:11434 for native Mac Ollama)
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-qwen2.5vl:7b}
+      OLLAMA_AGENT_MODEL: ${OLLAMA_AGENT_MODEL:-qwen3:8b}
+      # Independent provider switches: ollama | gemini | openai
+      VISION_MODEL_PROVIDER: ${VISION_MODEL_PROVIDER:-ollama}
+      AGENT_MODEL_PROVIDER: ${AGENT_MODEL_PROVIDER:-ollama}
+      # Optional cloud fallback models (used only when provider is gemini or openai)
+      GEMINI_VISION_MODEL: ${GEMINI_VISION_MODEL:-models/gemini-2.5-flash}
+      GEMINI_AGENT_MODEL: ${GEMINI_AGENT_MODEL:-models/gemini-2.5-flash}
+      OPENAI_VISION_MODEL: ${OPENAI_VISION_MODEL:-gpt-4o}
+      OPENAI_AGENT_MODEL: ${OPENAI_AGENT_MODEL:-gpt-4o-mini}
+      MIN_VISION_CONFIDENCE: ${MIN_VISION_CONFIDENCE:-0.45}
+      MAX_IMAGE_SIZE_MB: ${MAX_IMAGE_SIZE_MB:-10}
+      MAX_CLARIFICATION_ROUNDS: ${MAX_CLARIFICATION_ROUNDS:-3}
+    volumes:
+      - sketch2schema_n8n_data:/home/node/.n8n
+      - ./n8n:/files/n8n:ro
+
+volumes:
+  sketch2schema_n8n_data:
+  sketch2schema_ollama_data:
