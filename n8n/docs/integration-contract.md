@@ -1,41 +1,37 @@
 # Sketch2Schema — Integration Contract
 
-This document specifies all JSON and HTTP contracts between **Person 1 (Frontend)**, **Person 2 (n8n)**, and **Person 3 (FastAPI Backend)**.
-
-Each interface is explicitly labeled as either:
-- **CONFIRMED:** Directly observed in the repository's existing frontend code (`src/services/api.ts`, `src/types/workflow.ts`, `src/App.tsx`, `.env.example`).
-- **PROVISIONAL:** Derived from Person 2/3 integration specifications because Person 3's backend branch is not yet merged into this branch.
+This document records the **verified** JSON and HTTP contracts connecting **Frontend (`src/`)**, **n8n (`n8n/`)**, and **Backend (`backend/`)**.
 
 ---
 
-## 1. Frontend → n8n: Initial Diagram Upload (**CONFIRMED**)
+## 1. Compatibility & Reconciliation Summary
 
-- **Endpoint:** `POST ${VITE_N8N_WEBHOOK_URL}` (default `http://localhost:5678/webhook/sketch2schema`)
-- **Source of truth:** `src/services/api.ts` (`analyzeDiagram`)
-- **Content-Type:** `multipart/form-data`
-
-| Form Field | Type | Required | Notes / Reconciliation |
+| Integration Point | Backend Actual Contract (`backend/`) | n8n Handling (`n8n/Sketch2Schema.json`) | Frontend Actual Contract (`src/`) |
 | --- | --- | --- | --- |
-| `file` | Binary (`File`) | Yes | JPG, JPEG, or PNG. Note: n8n `Validate Input & Init State` also accepts `image` or `data` binary fields for CLI testing convenience and normalizes to `binary.file`. |
-| `mode` | String | Yes | `'create'` or `'update'`. |
-| `target_schema` | String | Conditional | Required by frontend validation when `mode === 'update'`; optional in `create` mode (n8n defaults to sanitized `project_id` or `'generated'`). |
-| `notes` | String | No | Sent by frontend (`formData.append('notes', ...)`). n8n accepts both `notes` and provisional `change_notes`. |
-| `db_connection_url` | String | No | Optional `postgresql://...` or `postgres://...` URL. Isolated internally by n8n and never sent to AI models or returned in responses. |
-| `project_id` | String | No (Provisional) | Not currently sent by `src/services/api.ts`. n8n derives a sanitized `project_id` from `target_schema` or defaults to `'project_001'`. |
+| Ollama Vision / Agent | `POST ${OLLAMA_BASE_URL}/api/chat` with `{ model, stream: false, think: false, format: "json" \| Schema, messages }` | `Extract Image Base64` encodes `binary.file` to base64 in `messages[0].images`; `Normalize Vision` & `Validate Agent Output` parse `message.content` | N/A |
+| Schema Discovery | `GET /api/schemas` → `{ "schemas": string[] }` | N/A (Frontend calls Backend directly) | `listSchemas()` expects `{ schemas: string[] }` |
+| SQL Preview Request | `POST /api/schema/preview` expects `{ project_id, target_schema, er_model }` where each entity has `attributes: [{ name, type, primary_key, nullable, unique }]` and each relationship has `{ name, entity_a, entity_b, cardinality }` | `Validate Agent Output` & `Prepare Backend Preview` map Vision/Agent output strictly to `SchemaPreviewRequest` (no unsupported top-level fields) | N/A |
+| SQL Preview Response | Returns `{ status: "preview_ready", project_id, preview_id, target_schema, sql, tables, relationships, warnings }` | `Normalize Preview Response` reads `sql`, `preview_id`, `tables`, `relationships`, `warnings` and emits `status: "needs_approval"` | `App.tsx` switches on `res.status === 'needs_approval'` and reads `er_summary`, `sql_preview`, `warnings`, `resume_url` |
+| SQL Execution Request | `POST /api/schema/execute-and-verify` expects `{ project_id, preview_id, approved: true }` | `Evaluate Approval Response` verifies `approved === true`, ignores any client-supplied SQL, and forwards exact `ExecuteAndVerifyRequest` | `Step4Approval` posts `{ approved: true, job_id }` to `resume_url` |
+| Execution & Verification Response | Returns `{ status: "completed", project_id, preview_id, schema_name, target_schema, sql_final, tables: [{ name, columns: TableResultColumn[], sample_rows }], relationships, verification: VerificationResult }` | `Evaluate Execution & Verification` flattens `tables[].columns` to `string[]` (preserving `column_details`), maps `duplicate_primary_key_blocked` / `invalid_foreign_key_blocked` / `null_primary_key_blocked` to frontend scorecard keys, and checks `verification.overall_status` | `Step5Results` reads `target_schema`, `sql_final`, `verification.{valid_inserts, duplicate_pk_blocked, bad_fk_blocked, null_pk_blocked}`, `repair_attempts`, `tables[{ name, columns: string[], sample_rows }]`, `logs` |
+| Backend Error Responses | HTTP `400`, `403`, `404`, `409`, `413`, `422`, `500`, `503` with `{ status: "error", error_code, message, details? }` | `Format Backend Preview Error` & `Handle Execution Error` parse FastAPI `error_code`/`message`/`details` and respond `HTTP 200` `{ status: "error", error_code, message, logs }` | `api.ts` parses JSON on HTTP `200` so `ErrorView.tsx` displays full agent `logs` |
 
 ---
 
-## 2. n8n → Frontend: Workflow Stage Responses (**CONFIRMED**)
+## 2. Frontend ↔ n8n Contracts
 
-**Source of truth:** `src/types/workflow.ts` (`WorkflowResponse`) and `src/App.tsx` (`applyWorkflowResponse`).
+### 2A. Initial Diagram Upload (`POST /webhook/sketch2schema`)
+- **Content-Type:** `multipart/form-data` (`src/services/api.ts`)
+- **Fields:**
+  - `file` (required JPG/JPEG/PNG; n8n also accepts `image` or `data` for CLI tests)
+  - `mode` (required `'create'` | `'update'`)
+  - `target_schema` (required in `'update'` mode; defaults to `'generated'` in `'create'` mode)
+  - `notes` (optional; n8n also accepts `change_notes`)
+  - `db_connection_url` (optional `postgresql://` / `postgres://`; never sent to Vision/AI Agent/logs)
+  - `project_id` (optional; derived from `target_schema` or `'project_001'`)
 
-> **Important Contract Reconciliation (`needs_approval` vs `approval_required`):**
-> The provisional specification referenced `approval_required`, but `src/types/workflow.ts` and `src/App.tsx` strictly switch on `res.status === 'needs_approval'`. Returning `approval_required` would cause `App.tsx` to fall into the error branch. Therefore, n8n returns **`status: "needs_approval"`** while also including **`preview_id`** in the payload for backend correlation.
-
-> **Important HTTP Status Convention for Errors:**
-> In `src/services/api.ts`, if `res.ok` is `false` (HTTP 4xx/5xx), the frontend discards the JSON body and builds a generic `Webhook request failed` error with a single synthetic log entry. To preserve full n8n diagnostic `logs` inside `ErrorView.tsx`, `Respond Error` returns **HTTP `200`** with `status: "error"`, `error_code`, `message`, and `logs`.
-
-### 2A. Clarification Needed (`needs_clarification`)
+### 2B. Clarification Stage (`needs_clarification` → `POST resume_url`)
+- **n8n Response:**
 ```json
 {
   "status": "needs_clarification",
@@ -44,264 +40,133 @@ Each interface is explicitly labeled as either:
   "resume_url": "http://localhost:5678/webhook-waiting/12",
   "questions": [
     {
-      "id": "teaches_cardinality",
-      "question": "The \"TEACHES\" diamond connects PROFESSOR and COURSE with overlapping labels. What is the intended cardinality?",
+      "id": "rel_card_0_Student_Course",
+      "question": "What is the intended cardinality for relationship \"enrolls\" between Student and Course?",
       "type": "choice",
       "options": ["1:N", "M:N", "1:1"]
-    },
-    {
-      "id": "enrollment_pk",
-      "question": "Confirm or customize the primary key column name for the ENROLLS junction table.",
-      "type": "text"
     }
   ],
-  "logs": [
-    {
-      "step": "ER Graph Validation",
-      "tool": "er_auditor_agent",
-      "message": "Detected 2 ambiguity item(s) requiring human clarification (round 1/3).",
-      "timestamp": "2026-12-02T16:30:00.000Z"
-    }
-  ]
+  "logs": []
+}
+```
+- **Frontend Resume POST (`resumeWorkflow`):**
+```json
+{
+  "job_id": "job_m4x9k_12",
+  "answers": {
+    "rel_card_0_Student_Course": "M:N"
+  }
 }
 ```
 
-### 2B. SQL Approval Gate (`needs_approval`)
+### 2C. Approval Stage (`needs_approval` → `POST resume_url`)
+- **n8n Response (`status: "needs_approval"`):**
 ```json
 {
   "status": "needs_approval",
   "job_id": "job_m4x9k_12",
-  "preview_id": "preview_abc123",
+  "preview_id": "preview_a1b2c3d4e5f6",
   "project_id": "college_db",
   "resume_url": "http://localhost:5678/webhook-waiting/12",
   "mode": "create",
   "target_schema": "college_db",
   "er_summary": {
     "entities": [
-      {
-        "name": "student",
-        "primary_key": "student_id",
-        "attributes": ["student_id", "name", "major", "email"]
-      }
+      { "name": "Student", "primary_key": "student_id", "attributes": ["student_id", "name", "email"] }
     ],
     "relationships": [
-      { "from": "student", "to": "course", "cardinality": "M:N" }
+      { "from": "enrolls", "to": "Student", "cardinality": "M:N" }
     ]
   },
-  "sql_preview": "CREATE SCHEMA IF NOT EXISTS college_db;\nCREATE TABLE college_db.student (...);",
+  "sql_preview": "-- Deterministic PostgreSQL DDL compiled by Sketch2Schema\nCREATE SCHEMA IF NOT EXISTS \"college_db\"; ...",
   "warnings": [],
   "logs": []
 }
 ```
-
-### 2C. Execution & Verification Completed (`completed`)
-Combines every field required by `CompletedResponse` (`src/types/workflow.ts`) plus enriched schema/relationship fields for visual rendering:
-
-```json
-{
-  "status": "completed",
-  "job_id": "job_m4x9k_12",
-  "project_id": "college_db",
-  "target_schema": "college_db",
-  "schema_name": "college_db",
-  "sql_final": "CREATE SCHEMA IF NOT EXISTS college_db; ...",
-  "verification": {
-    "valid_inserts": true,
-    "duplicate_pk_blocked": true,
-    "bad_fk_blocked": true,
-    "null_pk_blocked": true
-  },
-  "repair_attempts": [
-    {
-      "attempt": 1,
-      "error": "ERROR: syntax error at or near \"order\"",
-      "action_taken": "Renamed entity 'order' to 'orders' and re-generated preview.",
-      "resolved": true
-    }
-  ],
-  "tables": [
-    {
-      "name": "student",
-      "columns": ["student_id", "name", "major", "email"],
-      "sample_rows": [
-        { "student_id": 1001, "name": "Aarav Patel", "major": "CS", "email": "aarav@univ.edu" }
-      ],
-      "data_types": { "student_id": "INTEGER", "name": "VARCHAR(120)" },
-      "primary_keys": ["student_id"],
-      "foreign_keys": []
-    }
-  ],
-  "relationships": [
-    { "from": "student", "to": "course", "cardinality": "M:N" }
-  ],
-  "er_summary": { "entities": [], "relationships": [] },
-  "errors": [],
-  "logs": []
-}
-```
-
-### 2D. Structured Error (`error`)
-```json
-{
-  "status": "error",
-  "error_code": "BLURRY_OR_UNREADABLE_IMAGE",
-  "job_id": "job_m4x9k_12",
-  "message": "Diagram image was rejected because it could not be read reliably...",
-  "logs": [
-    {
-      "step": "Quality Gate Rejected",
-      "tool": "workflow_guard",
-      "message": "Measured diagram readability confidence 14% (minimum 45%).",
-      "timestamp": "2026-12-02T16:30:01.000Z"
-    }
-  ]
-}
-```
-
----
-
-## 3. Frontend → n8n: Resume Requests (**CONFIRMED**)
-
-**Source of truth:** `src/services/api.ts` (`resumeWorkflow`) and `src/App.tsx`.
-
-### 3A. Clarification Answer Submission
-- **Endpoint:** `POST ${resume_url}`
-- **Headers:** `Content-Type: application/json`, `Accept: application/json`
-- **Body:**
-```json
-{
-  "job_id": "job_m4x9k_12",
-  "answers": {
-    "teaches_cardinality": "1:N",
-    "enrollment_pk": "enrollment_id"
-  }
-}
-```
-- **n8n Response:** Returns either another `needs_clarification` (multi-round, up to `MAX_CLARIFICATION_ROUNDS`), `needs_approval` (once SQL preview is generated), or `error`.
-
-### 3B. SQL Approval / Rejection Submission
-- **Endpoint:** `POST ${resume_url}`
-- **Headers:** `Content-Type: application/json`, `Accept: application/json`
-- **Body (Approve):**
+- **Frontend Resume POST (`resumeWorkflow`):**
 ```json
 {
   "approved": true,
   "job_id": "job_m4x9k_12"
 }
 ```
-- **Body (Reject — supported by n8n even if current frontend Cancel resets locally):**
-```json
-{
-  "approved": false,
-  "job_id": "job_m4x9k_12"
-}
-```
-- **Security Guarantee:** `Evaluate Approval Response` ignores any raw SQL sent from the client and forwards only `{ project_id, preview_id, approved: true }` to the backend.
-- **n8n Response:** Returns `completed`, `needs_approval` (if backend verification fails and self-repair proposes modified SQL requiring fresh user approval), or `error`.
+- Sending `{"approved": false, "job_id": "..."}` aborts cleanly (`SQL_EXECUTION_REJECTED`) without calling `/api/schema/execute-and-verify`.
 
----
-
-## 4. n8n ↔ Backend (Person 3 FastAPI) Contracts
-
-### 4A. Schema Discovery (Frontend → Backend Direct) (**CONFIRMED**)
-- **Endpoint:** `GET ${VITE_API_BASE_URL}/api/schemas`
-- **Source of truth:** `src/services/api.ts` (`listSchemas`)
-- **Expected Response:**
-```json
-{
-  "schemas": ["college_db", "ecommerce_v1", "project_001"]
-}
-```
-
-### 4B. SQL Preview Generation (**PROVISIONAL**)
-- **Endpoint:** `POST ${BACKEND_URL}/api/schema/preview`
-- **Request Body (sent by n8n `Backend SQL Preview`):**
-```json
-{
-  "project_id": "project_001",
-  "target_schema": "college_db",
-  "mode": "create",
-  "notes": "Optional migration notes in update mode",
-  "er_model": {
-    "entities": [
-      {
-        "name": "student",
-        "primary_key": "student_id",
-        "attributes": [
-          { "name": "student_id", "data_type": "INTEGER", "nullable": false, "unique": true }
-        ]
-      }
-    ],
-    "relationships": [
-      { "name": "enrolls", "from": "student", "to": "course", "cardinality": "M:N", "optionality": "optional" }
-    ]
-  }
-}
-```
-*(Optional `db_connection_url` is included only if provided by the user in Step 1 Advanced Settings.)*
-
-- **Expected Backend Response (Provisional):**
-```json
-{
-  "preview_id": "preview_123",
-  "target_schema": "college_db",
-  "sql_preview": "CREATE SCHEMA IF NOT EXISTS college_db;\n...",
-  "warnings": [],
-  "er_summary": {
-    "entities": [],
-    "relationships": []
-  }
-}
-```
-*(n8n also accepts `sql` as a fallback alias for `sql_preview`, and `schema_name` as a fallback alias for `target_schema`.)*
-
-### 4C. SQL Execution & Verification (**PROVISIONAL**)
-- **Endpoint:** `POST ${BACKEND_URL}/api/schema/execute-and-verify`
-- **Request Body (sent by n8n `Backend Execute & Verify`):**
-```json
-{
-  "project_id": "project_001",
-  "preview_id": "preview_123",
-  "approved": true
-}
-```
-- **Expected Backend Response (Provisional — Success):**
+### 2D. Completed Stage (`completed`)
 ```json
 {
   "status": "completed",
+  "job_id": "job_m4x9k_12",
+  "project_id": "college_db",
+  "preview_id": "preview_a1b2c3d4e5f6",
+  "target_schema": "college_db",
   "schema_name": "college_db",
-  "sql_final": "CREATE SCHEMA IF NOT EXISTS college_db;\n...",
+  "sql_final": "...",
   "verification": {
     "valid_inserts": true,
     "duplicate_pk_blocked": true,
     "bad_fk_blocked": true,
-    "null_pk_blocked": true
+    "null_pk_blocked": true,
+    "table_creation": true,
+    "duplicate_primary_key_blocked": true,
+    "invalid_foreign_key_blocked": true,
+    "null_primary_key_blocked": true,
+    "not_null_enforcement": true,
+    "junction_table_constraints": true,
+    "relationship_correctness": true,
+    "overall_status": "passed",
+    "checks": []
   },
+  "repair_attempts": [],
   "tables": [
     {
-      "name": "student",
-      "columns": ["student_id", "name"],
-      "sample_rows": [{ "student_id": 1, "name": "Aarav Patel" }],
-      "data_types": { "student_id": "INTEGER", "name": "VARCHAR(120)" },
+      "name": "Student",
+      "columns": ["student_id", "name", "email"],
+      "sample_rows": [{ "student_id": 1, "name": "Rahul Sharma", "email": "rahul1@example.com" }],
+      "column_details": [
+        { "name": "student_id", "type": "INTEGER", "primary_key": true, "foreign_key": false, "nullable": false }
+      ],
+      "data_types": { "student_id": "INTEGER", "name": "VARCHAR(120)", "email": "VARCHAR(255)" },
       "primary_keys": ["student_id"],
       "foreign_keys": []
     }
   ],
-  "relationships": [
-    { "from": "student", "to": "course", "cardinality": "M:N" }
-  ]
+  "relationships": [],
+  "er_summary": { "entities": [], "relationships": [] },
+  "executed_at": "2026-12-02T17:20:00Z",
+  "errors": [],
+  "logs": []
 }
 ```
-- **Expected Backend Response (Provisional — Verification or Execution Failure):**
-  Either HTTP `200` with `status: "failed"` / `verification_passed: false` / any `verification.* === false` / `errors: [...]`, **or** HTTP `400`/`422` containing `verification`, `failed_checks`, `sql_error`, or `errors`. In both cases, n8n routes diagnostics to the AI Agent for up to 2 bounded self-repair cycles with mandatory re-approval.
 
 ---
 
-## 5. Asynchronous Execution & Long-Running Considerations
+## 3. n8n ↔ Backend (`backend/`) Contracts (Confirmed)
 
-1. **Zero indefinite HTTP wait:** The initial `POST /webhook/sketch2schema` request terminates at `Respond Needs Clarification` or `Respond Needs Approval` **before** entering any `Wait` node. Each `Wait` node suspends state in n8n's database and resumes only when the frontend calls `resume_url`.
-2. **Synchronous per-step resume assumption in current frontend (`src/services/api.ts`):**
-   - Currently, `resumeWorkflow(resumeUrl, payload)` awaits the HTTP response directly from the `resume_url` POST call.
-   - To support that without modifying Person 1's frontend, both `Wait for Clarification` and `Wait for Approval` are configured with `"responseMode": "responseNode"` (requires **n8n >= 1.47**).
-3. **Optional Future Polling Integration (if behind strict gateway timeouts or older n8n):**
-   - If the team runs behind a strict reverse-proxy timeout (<60s for Vision + Agent + Postgres execution) or an older n8n version where `Wait` returns `202` / `{"message":"Workflow was started"}`, Person 1 & Person 2 can adopt a job-status polling endpoint (`GET /webhook/sketch2schema/status?job_id=...` or FastAPI `GET /api/jobs/{job_id}`) where `resumeWorkflow` receives `{ status: "processing", job_id, status_url }` and `Step2Progress` polls until `needs_clarification`, `needs_approval`, `completed`, or `error`. No frontend edits were made in this branch per repository isolation rules.
+### 3A. `POST ${BACKEND_URL}/api/schema/preview`
+- **Request (`SchemaPreviewRequest`):**
+  `{ project_id, target_schema, er_model: { entities: [{ name, attributes: [{ name, type, primary_key, nullable, unique }] }], relationships: [{ name, entity_a, entity_b, cardinality, junction_table_name?, fk_side?, on_delete?, attributes? }] } }`
+- **Response (`SchemaPreviewResponse`):**
+  `{ status: "preview_ready", project_id, preview_id, target_schema, sql, tables, relationships, warnings }`
+- **Errors:**
+  - `422` (`MISSING_PRIMARY_KEY`, `INVALID_IDENTIFIER`, `UNSUPPORTED_DATA_TYPE`, `INVALID_CARDINALITY`, `INVALID_RELATIONSHIP`, `PROTECTED_SCHEMA`, `REQUEST_VALIDATION_ERROR`, `EMPTY_MODEL`, `DUPLICATE_ENTITY`, `DUPLICATE_ATTRIBUTE`, `EMPTY_ENTITY`)
+  - `400` (`SQL_COMPILATION_ERROR`)
+  - `413` (`PAYLOAD_TOO_LARGE`)
+
+### 3B. `POST ${BACKEND_URL}/api/schema/execute-and-verify`
+- **Request (`ExecuteAndVerifyRequest`):**
+  `{ project_id, preview_id, approved: true }`
+- **Response (`ExecutionResultResponse`):**
+  `{ status: "completed", project_id, preview_id, schema_name, target_schema, sql_final, tables, relationships, verification, executed_at }`
+- **Errors:**
+  - `400` (`EXECUTION_NOT_APPROVED`, `SQL_EXECUTION_ERROR`)
+  - `403` (`DATABASE_PERMISSION_ERROR`)
+  - `404` (`PREVIEW_NOT_FOUND`, `PREVIEW_EXPIRED`)
+  - `409` (`DUPLICATE_SCHEMA_OR_TABLE`)
+  - `422` (`PROJECT_MISMATCH`)
+  - `500` (`SAMPLE_DATA_INSERTION_ERROR`, `INTERNAL_SERVER_ERROR`)
+  - `503` (`DATABASE_CONNECTION_ERROR`)
+
+### 3C. Asynchronous Design & Timeout Behavior
+- Both `Wait for Clarification` and `Wait for Approval` suspend execution in n8n's database (`limitWaitTime: true`, `60 minutes`) so the original HTTP request is never kept open indefinitely.
+- Both `Wait` nodes use `responseMode: "responseNode"` (n8n ≥ 1.47) so `resumeWorkflow()` receives JSON directly. If running behind a strict reverse-proxy timeout or older n8n, an async polling alternative can target `GET /api/projects/{project_id}/result` on the backend.
