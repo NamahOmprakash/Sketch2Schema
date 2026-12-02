@@ -23,7 +23,7 @@
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Validate incoming multipart/form-data upload and initialize workflow state\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst nowIso = () => new Date().toISOString();\n\nconst sanitizeIdentifier = (raw, fallback) => {\n  const cleaned = String(raw ?? '')\n    .trim()\n    .toLowerCase()\n    .replace(/[^a-z0-9_]+/g, '_')\n    .replace(/^_+|_+$/g, '')\n    .slice(0, 63);\n  if (!cleaned) return fallback;\n  return /^[a-z_]/.test(cleaned) ? cleaned : `s_${cleaned}`.slice(0, 63);\n};\n\nconst item = $input.first() || { json: {}, binary: {} };\nconst rawJson = item.json || {};\nconst body = (rawJson.body && typeof rawJson.body === 'object') ? rawJson.body : rawJson;\nconst binaryMap = item.binary || {};\n\nconst execId = (typeof $execution !== 'undefined' && $execution?.id)\n  ? String($execution.id)\n  : Math.random().toString(36).slice(2, 8);\nconst jobId = `job_${Date.now().toString(36)}_${execId}`;\n\nconst logs = [\n  {\n    step: 'Webhook Triggered',\n    tool: 'n8n_webhook',\n    message: 'Received POST /webhook/sketch2schema request.',\n    timestamp: nowIso(),\n  },\n];\n\nconst fail = (errorCode, message) => {\n  logs.push({\n    step: 'Input Validation Failed',\n    tool: 'webhook_validator',\n    message,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        valid: false,\n        error_response: {\n          status: 'error',\n          error_code: errorCode,\n          job_id: jobId,\n          message,\n          logs,\n        },\n      },\n    },\n  ];\n};\n\n// Locate uploaded image binary across expected field names\nconst candidateKeys = ['file', 'image', 'data', ...Object.keys(binaryMap)];\nlet binaryKey = null;\nfor (const k of candidateKeys) {\n  if (k && binaryMap[k]) {\n    binaryKey = k;\n    break;\n  }\n}\n\nif (!binaryKey) {\n  return fail(\n    'MISSING_IMAGE',\n    'No ER diagram image file was found in the multipart/form-data upload (expected field \"file\").',\n  );\n}\n\nconst bin = binaryMap[binaryKey];\nconst fileName = String(bin.fileName || 'diagram.jpg');\nconst mimeType = String(bin.mimeType || '').toLowerCase();\nconst lowerName = fileName.toLowerCase();\n\nconst allowedMimes = new Set(['image/jpeg', 'image/jpg', 'image/png']);\nconst hasValidExt = lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg') || lowerName.endsWith('.png');\nconst mimeAllowed = allowedMimes.has(mimeType) || (mimeType === 'application/octet-stream' && hasValidExt) || (!mimeType && hasValidExt);\n\nif (!mimeAllowed) {\n  return fail(\n    'UNSUPPORTED_IMAGE_FORMAT',\n    `Unsupported image format (${mimeType || fileName}). Only JPG, JPEG, and PNG diagrams are accepted.`,\n  );\n}\n\n// Compute byte size reliably from base64 payload or binary metadata\nlet byteSize = 0;\nif (typeof bin.data === 'string' && bin.data.length > 0) {\n  const padding = bin.data.endsWith('==') ? 2 : bin.data.endsWith('=') ? 1 : 0;\n  byteSize = Math.floor((bin.data.length * 3) / 4) - padding;\n} else if (typeof bin.fileSize === 'number') {\n  byteSize = bin.fileSize;\n} else if (typeof bin.fileSize === 'string') {\n  const parsed = Number.parseFloat(bin.fileSize);\n  if (!Number.isNaN(parsed)) byteSize = parsed;\n}\n\nconst maxMb = Number(getEnv('MAX_IMAGE_SIZE_MB', '10')) || 10;\nconst maxBytes = maxMb * 1024 * 1024;\nif (byteSize <= 0) {\n  return fail('EMPTY_IMAGE', 'Uploaded ER diagram image appears to be empty (0 bytes).');\n}\nif (byteSize > maxBytes) {\n  return fail(\n    'IMAGE_TOO_LARGE',\n    `Uploaded ER diagram exceeds the ${maxMb} MB maximum file size limit.`,\n  );\n}\n\n// Validate mode\nconst rawMode = String(body.mode ?? '').trim().toLowerCase();\nif (!rawMode) {\n  return fail('MISSING_MODE', 'Required field \"mode\" is missing (expected \"create\" or \"update\").');\n}\nif (rawMode !== 'create' && rawMode !== 'update') {\n  return fail(\n    'UNSUPPORTED_MODE',\n    `Unsupported mode \"${rawMode}\". Supported values are \"create\" and \"update\".`,\n  );\n}\n\n// Validate target_schema (required in update mode, optional in create mode)\nconst rawTargetSchema = String(body.target_schema ?? '').trim();\nconst pgIdentRegex = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;\nif (rawMode === 'update' && !rawTargetSchema) {\n  return fail(\n    'MISSING_TARGET_SCHEMA',\n    'Field \"target_schema\" is required when mode is \"update\".',\n  );\n}\nif (rawTargetSchema && !pgIdentRegex.test(rawTargetSchema)) {\n  return fail(\n    'INVALID_TARGET_SCHEMA',\n    `Invalid PostgreSQL schema identifier \"${rawTargetSchema}\". Use letters, numbers, and underscores only.`,\n  );\n}\n\n// Validate optional DB connection URL without ever forwarding it to AI nodes or logs\nconst rawDbUrl = String(body.db_connection_url ?? '').trim();\nif (rawDbUrl && !/^postgres(?:ql)?:\\/\\/.+/i.test(rawDbUrl)) {\n  return fail(\n    'INVALID_DB_CONNECTION_URL',\n    'Optional \"db_connection_url\" must start with postgresql:// or postgres://.',\n  );\n}\n\n// Accept both frontend \"notes\" and provisional \"change_notes\"\nconst notes = String(body.notes ?? body.change_notes ?? '').trim();\nconst projectId = sanitizeIdentifier(body.project_id, sanitizeIdentifier(rawTargetSchema, 'project_001'));\nconst targetSchema = rawTargetSchema || (rawMode === 'create' ? sanitizeIdentifier(body.project_id, 'generated') : 'generated');\nconst maxClarificationRounds = Number(getEnv('MAX_CLARIFICATION_ROUNDS', '3')) || 3;\n\nlogs.push({\n  step: 'Ingest & Pre-Check',\n  tool: 'webhook_validator',\n  message: `Validated \"${fileName}\" (${Math.max(1, Math.round(byteSize / 1024))} KB) in ${rawMode} mode for schema \"${targetSchema}\".`,\n  timestamp: nowIso(),\n});\n\nconst state = {\n  job_id: jobId,\n  project_id: projectId,\n  mode: rawMode,\n  target_schema: targetSchema,\n  notes,\n  // Kept strictly internal; never included in Vision, AI Agent, logs, or frontend responses\n  internal_db_url: rawDbUrl || null,\n  file_name: fileName,\n  clarification_round: 0,\n  max_clarification_rounds: maxClarificationRounds,\n  clarification_history: [],\n  repair_attempt: 0,\n  max_repair_attempts: 2,\n  repair_history: [],\n  repair_context: null,\n  er_model: { entities: [], relationships: [] },\n  er_summary: { entities: [], relationships: [] },\n  vision_ambiguities: [],\n  warnings: [],\n  preview_id: null,\n  sql_preview: null,\n  logs,\n};\n\nreturn [\n  {\n    json: {\n      valid: true,\n      state,\n    },\n    binary: {\n      file: bin,\n    },\n  },\n];"
+        "jsCode": "// Validate incoming multipart/form-data upload and initialize workflow state\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst nowIso = () => new Date().toISOString();\n\nconst sanitizeIdentifier = (raw, fallback) => {\n  const cleaned = String(raw ?? '')\n    .trim()\n    .toLowerCase()\n    .replace(/[^a-z0-9_]+/g, '_')\n    .replace(/^_+|_+$/g, '')\n    .slice(0, 63);\n  if (!cleaned) return fallback;\n  return /^[a-z_]/.test(cleaned) ? cleaned : `s_${cleaned}`.slice(0, 63);\n};\n\nconst parseFileSizeBytes = (bin) => {\n  if (!bin || typeof bin !== 'object') return 0;\n  if (typeof bin.fileSize === 'number' && Number.isFinite(bin.fileSize)) {\n    return bin.fileSize;\n  }\n  if (typeof bin.fileSize === 'string') {\n    const m = bin.fileSize.trim().match(/^([\\d.]+)\\s*(b|bytes|kb|mb|gb)?$/i);\n    if (m) {\n      const val = Number.parseFloat(m[1]);\n      const unit = (m[2] || 'b').toLowerCase();\n      if (unit === 'gb') return Math.round(val * 1024 * 1024 * 1024);\n      if (unit === 'mb') return Math.round(val * 1024 * 1024);\n      if (unit === 'kb') return Math.round(val * 1024);\n      return Math.round(val);\n    }\n  }\n  // In n8n 2.x filesystem binary mode, bin.data is the placeholder \"filesystem-v2\"\n  if (typeof bin.data === 'string' && bin.data.length > 0 && bin.data !== 'filesystem-v2' && !bin.id) {\n    const padding = bin.data.endsWith('==') ? 2 : bin.data.endsWith('=') ? 1 : 0;\n    return Math.floor((bin.data.length * 3) / 4) - padding;\n  }\n  // Filesystem binary handle exists without inline size metadata\n  if (bin.id || bin.data === 'filesystem-v2') return 1;\n  return 0;\n};\n\nconst item = $input.first() || { json: {}, binary: {} };\nconst rawJson = item.json || {};\nconst body = (rawJson.body && typeof rawJson.body === 'object') ? rawJson.body : rawJson;\nconst binaryMap = item.binary || {};\n\nconst execId = (typeof $execution !== 'undefined' && $execution?.id)\n  ? String($execution.id)\n  : Math.random().toString(36).slice(2, 8);\nconst jobId = `job_${Date.now().toString(36)}_${execId}`;\n\nconst logs = [\n  {\n    step: 'Webhook Triggered',\n    tool: 'n8n_webhook',\n    message: 'Received POST /webhook/sketch2schema request.',\n    timestamp: nowIso(),\n  },\n];\n\nconst fail = (errorCode, message) => {\n  logs.push({\n    step: 'Input Validation Failed',\n    tool: 'webhook_validator',\n    message,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        valid: false,\n        error_response: {\n          status: 'error',\n          error_code: errorCode,\n          job_id: jobId,\n          message,\n          logs,\n        },\n      },\n    },\n  ];\n};\n\n// Validate configured AI providers without allowing silent unintended cloud fallback\nconst supportedProviders = new Set(['ollama', 'gemini', 'openai']);\nconst visionProvider = getEnv('VISION_MODEL_PROVIDER', 'ollama').trim().toLowerCase();\nconst agentProvider = getEnv('AGENT_MODEL_PROVIDER', 'ollama').trim().toLowerCase();\n\nif (!supportedProviders.has(visionProvider)) {\n  return fail(\n    'UNSUPPORTED_AI_PROVIDER',\n    `Unsupported VISION_MODEL_PROVIDER \"${visionProvider}\". Expected one of: ollama, gemini, openai.`,\n  );\n}\nif (!supportedProviders.has(agentProvider)) {\n  return fail(\n    'UNSUPPORTED_AI_PROVIDER',\n    `Unsupported AGENT_MODEL_PROVIDER \"${agentProvider}\". Expected one of: ollama, gemini, openai.`,\n  );\n}\n\n// Locate uploaded image binary across expected field names\nconst candidateKeys = ['file', 'image', 'data', ...Object.keys(binaryMap)];\nlet binaryKey = null;\nfor (const k of candidateKeys) {\n  if (k && binaryMap[k]) {\n    binaryKey = k;\n    break;\n  }\n}\n\nif (!binaryKey) {\n  return fail(\n    'MISSING_IMAGE',\n    'No ER diagram image file was found in the multipart/form-data upload (expected field \"file\").',\n  );\n}\n\nconst bin = binaryMap[binaryKey];\nconst fileName = String(bin.fileName || 'diagram.jpg');\nconst mimeType = String(bin.mimeType || '').toLowerCase();\nconst lowerName = fileName.toLowerCase();\n\nconst allowedMimes = new Set(['image/jpeg', 'image/jpg', 'image/png']);\nconst hasValidExt = lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg') || lowerName.endsWith('.png');\nconst mimeAllowed = allowedMimes.has(mimeType) || (mimeType === 'application/octet-stream' && hasValidExt) || (!mimeType && hasValidExt);\n\nif (!mimeAllowed) {\n  return fail(\n    'UNSUPPORTED_IMAGE_FORMAT',\n    `Unsupported image format (${mimeType || fileName}). Only JPG, JPEG, and PNG diagrams are accepted.`,\n  );\n}\n\nconst byteSize = parseFileSizeBytes(bin);\nconst maxMb = Number(getEnv('MAX_IMAGE_SIZE_MB', '10')) || 10;\nconst maxBytes = maxMb * 1024 * 1024;\nif (byteSize <= 0) {\n  return fail('EMPTY_IMAGE', 'Uploaded ER diagram image appears to be empty (0 bytes).');\n}\nif (byteSize > maxBytes) {\n  return fail(\n    'IMAGE_TOO_LARGE',\n    `Uploaded ER diagram exceeds the ${maxMb} MB maximum file size limit.`,\n  );\n}\n\n// Validate mode\nconst rawMode = String(body.mode ?? '').trim().toLowerCase();\nif (!rawMode) {\n  return fail('MISSING_MODE', 'Required field \"mode\" is missing (expected \"create\" or \"update\").');\n}\nif (rawMode !== 'create' && rawMode !== 'update') {\n  return fail(\n    'UNSUPPORTED_MODE',\n    `Unsupported mode \"${rawMode}\". Supported values are \"create\" and \"update\".`,\n  );\n}\n\n// Validate target_schema (required in update mode, optional in create mode)\nconst rawTargetSchema = String(body.target_schema ?? '').trim();\nconst pgIdentRegex = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;\nconst protectedSchemas = new Set(['pg_catalog', 'information_schema', 'pg_toast', 'sketch2schema_internal']);\n\nif (rawMode === 'update' && !rawTargetSchema) {\n  return fail(\n    'MISSING_TARGET_SCHEMA',\n    'Field \"target_schema\" is required when mode is \"update\".',\n  );\n}\nif (rawTargetSchema && !pgIdentRegex.test(rawTargetSchema)) {\n  return fail(\n    'INVALID_TARGET_SCHEMA',\n    `Invalid PostgreSQL schema identifier \"${rawTargetSchema}\". Use letters, numbers, and underscores only.`,\n  );\n}\nif (rawTargetSchema && (protectedSchemas.has(rawTargetSchema.toLowerCase()) || rawTargetSchema.toLowerCase().startsWith('pg_'))) {\n  return fail(\n    'PROTECTED_SCHEMA',\n    `Schema \"${rawTargetSchema}\" is protected and cannot be targeted.`,\n  );\n}\n\n// Validate optional DB connection URL without ever exposing it to AI models or logs\nconst rawDbUrl = String(body.db_connection_url ?? '').trim();\nif (rawDbUrl && !/^postgres(?:ql)?:\\/\\/.+/i.test(rawDbUrl)) {\n  return fail(\n    'INVALID_DB_CONNECTION_URL',\n    'Optional \"db_connection_url\" must start with postgresql:// or postgres://.',\n  );\n}\n\nconst notes = String(body.notes ?? body.change_notes ?? '').trim();\nconst projectId = sanitizeIdentifier(body.project_id, sanitizeIdentifier(rawTargetSchema, 'project_001'));\nconst targetSchema = rawTargetSchema || (rawMode === 'create' ? 'generated' : 'generated');\nconst maxClarificationRounds = Number(getEnv('MAX_CLARIFICATION_ROUNDS', '3')) || 3;\n\nlogs.push({\n  step: 'Ingest & Pre-Check',\n  tool: 'webhook_validator',\n  message: `Validated \"${fileName}\" (${Math.max(1, Math.round(byteSize / 1024))} KB) in ${rawMode} mode for schema \"${targetSchema}\" [vision=${visionProvider}, agent=${agentProvider}].`,\n  timestamp: nowIso(),\n});\n\nconst state = {\n  job_id: jobId,\n  project_id: projectId,\n  mode: rawMode,\n  target_schema: targetSchema,\n  notes,\n  internal_db_url: rawDbUrl || null,\n  file_name: fileName,\n  vision_provider: visionProvider,\n  agent_provider: agentProvider,\n  clarification_round: 0,\n  max_clarification_rounds: maxClarificationRounds,\n  clarification_history: [],\n  repair_attempt: 0,\n  max_repair_attempts: 2,\n  repair_history: [],\n  repair_context: null,\n  er_model: { entities: [], relationships: [] },\n  er_summary: { entities: [], relationships: [] },\n  vision_ambiguities: [],\n  warnings: [],\n  preview_id: null,\n  sql_preview: null,\n  logs,\n};\n\nreturn [\n  {\n    json: {\n      valid: true,\n      vision_provider: visionProvider,\n      agent_provider: agentProvider,\n      state,\n    },\n    binary: {\n      file: bin,\n    },\n  },\n];"
       },
       "id": "d104561e-8083-55a0-8ff7-3c5ec2f95062",
       "name": "Validate Input & Init State",
@@ -80,8 +80,128 @@
           "combinator": "and",
           "conditions": [
             {
+              "id": "vision-ollama-check",
+              "leftValue": "={{ $json.vision_provider || 'ollama' }}",
+              "rightValue": "ollama",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "b7b4ea2e-ce8b-5a24-9dfc-d0b6007dd9bd",
+      "name": "Is Vision Provider Ollama?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        720,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "binaryToPropery",
+        "binaryPropertyName": "file",
+        "destinationKey": "image_base64",
+        "options": {
+          "keepSource": "both"
+        }
+      },
+      "id": "c7a4c9bc-02eb-5d22-99b2-0edff4564813",
+      "name": "Extract Image Base64",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.1,
+      "position": [
+        940,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Build Ollama /api/chat multimodal vision request using actual base64 image bytes\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Validate Input & Init State').last().json;\nconst state = structuredClone(prev.state);\nconst item = $input.first() || { json: {}, binary: {} };\n\nlet b64 = String(item.json?.image_base64 || '').trim();\nif (!b64 && item.binary?.file?.data && item.binary.file.data !== 'filesystem-v2') {\n  b64 = String(item.binary.file.data).trim();\n}\nif (b64.startsWith('data:')) {\n  const comma = b64.indexOf(',');\n  if (comma !== -1) b64 = b64.slice(comma + 1);\n}\n\nif (!b64) {\n  state.logs.push({\n    step: 'Image Extraction Failed',\n    tool: 'ollama_vision',\n    message: 'Binary ER diagram image could not be encoded as base64 for Ollama vision.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        ollama_vision_ready: false,\n        error_response: {\n          status: 'error',\n          error_code: 'MISSING_IMAGE_BYTES',\n          job_id: state.job_id,\n          message: 'Uploaded ER diagram binary payload was empty or unreadable.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst maxMb = Number(getEnv('MAX_IMAGE_SIZE_MB', '10')) || 10;\nconst approxBytes = Math.floor((b64.length * 3) / 4);\nif (approxBytes > maxMb * 1024 * 1024) {\n  state.logs.push({\n    step: 'Image Size Exceeded',\n    tool: 'ollama_vision',\n    message: `Encoded diagram (${Math.round(approxBytes / (1024 * 1024))} MB) exceeds ${maxMb} MB limit.`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        ollama_vision_ready: false,\n        error_response: {\n          status: 'error',\n          error_code: 'IMAGE_TOO_LARGE',\n          job_id: state.job_id,\n          message: `Uploaded ER diagram exceeds the ${maxMb} MB limit for vision processing.`,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst model = getEnv('OLLAMA_VISION_MODEL', 'qwen2.5vl:7b').trim();\nconst visionPrompt = \"You are an expert Chen-notation ER diagram vision extractor.\\nInspect the uploaded ER diagram image carefully and return ONLY raw valid JSON (no markdown fences, no commentary) matching this exact schema:\\n{\\n  \\\"image_quality\\\": {\\n    \\\"readable\\\": true,\\n    \\\"confidence\\\": 0.92,\\n    \\\"blur_or_glare_detected\\\": false,\\n    \\\"rejection_reason\\\": \\\"\\\"\\n  },\\n  \\\"entities\\\": [\\n    {\\n      \\\"name\\\": \\\"Student\\\",\\n      \\\"attributes\\\": [\\n        { \\\"name\\\": \\\"student_id\\\", \\\"type\\\": \\\"INTEGER\\\", \\\"primary_key\\\": true, \\\"nullable\\\": false, \\\"unique\\\": false },\\n        { \\\"name\\\": \\\"name\\\", \\\"type\\\": \\\"VARCHAR(120)\\\", \\\"primary_key\\\": false, \\\"nullable\\\": false, \\\"unique\\\": false }\\n      ],\\n      \\\"ambiguities\\\": []\\n    }\\n  ],\\n  \\\"relationships\\\": [\\n    {\\n      \\\"name\\\": \\\"enrolls\\\",\\n      \\\"entity_a\\\": \\\"Student\\\",\\n      \\\"entity_b\\\": \\\"Course\\\",\\n      \\\"cardinality\\\": \\\"M:N\\\",\\n      \\\"optionality_from\\\": \\\"optional\\\",\\n      \\\"optionality_to\\\": \\\"mandatory\\\",\\n      \\\"ambiguity_reason\\\": \\\"\\\"\\n    }\\n  ],\\n  \\\"unreadable_or_ambiguous_elements\\\": [\\n    {\\n      \\\"id\\\": \\\"amb_1\\\",\\n      \\\"element_type\\\": \\\"cardinality\\\",\\n      \\\"target\\\": \\\"teaches\\\",\\n      \\\"description\\\": \\\"Overlapping 1 and N labels near Course edge\\\",\\n      \\\"suggested_options\\\": [\\\"1:N\\\", \\\"M:N\\\", \\\"1:1\\\"]\\n    }\\n  ]\\n}\\n\\nSTRICT RULES:\\n1. Allowed PostgreSQL attribute types: INTEGER, BIGINT, SMALLINT, SERIAL, BIGSERIAL, VARCHAR(n), CHAR(n), TEXT, NUMERIC(p,s), BOOLEAN, DATE, TIMESTAMP, TIMESTAMPTZ, FLOAT, REAL, DOUBLE PRECISION, UUID. If no type is written in the sketch, set type=null.\\n2. Do NOT invent missing primary keys, entity names, attributes, or cardinalities.\\n3. If a label is blurry, occluded by glare, or missing, set primary_key=false / cardinality=null and record it in unreadable_or_ambiguous_elements.\\n4. If the image is severely blurry or unreadable overall, set image_quality.readable=false, confidence < 0.45, and explain why in rejection_reason.\";\n\nreturn [\n  {\n    json: {\n      ollama_vision_ready: true,\n      state,\n      ollama_vision_model: model,\n      ollama_vision_request: {\n        model,\n        stream: false,\n        think: false,\n        format: 'json',\n        options: {\n          temperature: 0.1,\n          num_ctx: 8192,\n        },\n        messages: [\n          {\n            role: 'user',\n            content: visionPrompt,\n            images: [b64],\n          },\n        ],\n      },\n    },\n  },\n];"
+      },
+      "id": "24c2a29c-35e3-5709-a6de-0d8acea78fed",
+      "name": "Prepare Ollama Vision Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1160,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "ollama-vision-ready",
+              "leftValue": "={{ $json.ollama_vision_ready === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "7930f129-76e4-55dc-a025-7fae6bac0d6d",
+      "name": "Is Ollama Vision Payload Ready?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1380,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ((typeof $env !== 'undefined' && $env.OLLAMA_BASE_URL) ? $env.OLLAMA_BASE_URL : 'http://ollama:11434').replace(/\\/+$/, '') + '/api/chat' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ollama_vision_request) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "ae5901bd-0234-51eb-bdfa-8e27a73b33a4",
+      "name": "Vision: Ollama Analyze ER Diagram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        20
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
               "id": "vision-provider-check",
-              "leftValue": "={{ (typeof $env !== 'undefined' && $env.VISION_MODEL_PROVIDER ? $env.VISION_MODEL_PROVIDER : 'gemini').toLowerCase() }}",
+              "leftValue": "={{ $json.vision_provider || 'gemini' }}",
               "rightValue": "openai",
               "operator": {
                 "type": "string",
@@ -97,8 +217,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        740,
-        200
+        940,
+        280
       ]
     },
     {
@@ -112,7 +232,7 @@
         },
         "inputType": "base64",
         "binaryPropertyName": "file",
-        "text": "You are an expert Chen-notation ER diagram vision extractor.\nInspect the uploaded ER diagram image carefully and return ONLY raw valid JSON (no markdown fences, no commentary) with this exact structure:\n{\n  \"image_quality\": {\n    \"readable\": true,\n    \"confidence\": 0.92,\n    \"blur_or_glare_detected\": false,\n    \"rejection_reason\": \"\"\n  },\n  \"entities\": [\n    {\n      \"name\": \"student\",\n      \"primary_key\": \"student_id\",\n      \"primary_key_explicit\": true,\n      \"attributes\": [\n        { \"name\": \"student_id\", \"data_type\": \"INTEGER\", \"nullable\": false, \"unique\": true, \"is_primary_key\": true, \"is_foreign_key\": false, \"confidence\": 0.95 }\n      ],\n      \"ambiguities\": []\n    }\n  ],\n  \"relationships\": [\n    {\n      \"name\": \"enrolls\",\n      \"from_entity\": \"student\",\n      \"to_entity\": \"course\",\n      \"cardinality\": \"M:N\",\n      \"optionality_from\": \"optional\",\n      \"optionality_to\": \"mandatory\",\n      \"foreign_key_hint\": \"\",\n      \"confidence\": 0.9,\n      \"ambiguity_reason\": \"\"\n    }\n  ],\n  \"unreadable_or_ambiguous_elements\": [\n    {\n      \"id\": \"amb_1\",\n      \"element_type\": \"cardinality\",\n      \"target\": \"teaches\",\n      \"description\": \"Overlapping 1 and N labels near COURSE edge\",\n      \"suggested_options\": [\"1:N\", \"M:N\", \"1:1\"]\n    }\n  ]\n}\n\nSTRICT RULES:\n1. Do NOT invent missing primary keys, entity names, attributes, or cardinalities.\n2. If a label is blurry, occluded by glare, or missing, set primary_key=null / cardinality=null and record it in unreadable_or_ambiguous_elements.\n3. If the image is severely blurry or unreadable overall, set image_quality.readable=false, low confidence (<0.45), and explain why in rejection_reason.",
+        "text": "You are an expert Chen-notation ER diagram vision extractor.\nInspect the uploaded ER diagram image carefully and return ONLY raw valid JSON (no markdown fences, no commentary) matching this exact schema:\n{\n  \"image_quality\": {\n    \"readable\": true,\n    \"confidence\": 0.92,\n    \"blur_or_glare_detected\": false,\n    \"rejection_reason\": \"\"\n  },\n  \"entities\": [\n    {\n      \"name\": \"Student\",\n      \"attributes\": [\n        { \"name\": \"student_id\", \"type\": \"INTEGER\", \"primary_key\": true, \"nullable\": false, \"unique\": false },\n        { \"name\": \"name\", \"type\": \"VARCHAR(120)\", \"primary_key\": false, \"nullable\": false, \"unique\": false }\n      ],\n      \"ambiguities\": []\n    }\n  ],\n  \"relationships\": [\n    {\n      \"name\": \"enrolls\",\n      \"entity_a\": \"Student\",\n      \"entity_b\": \"Course\",\n      \"cardinality\": \"M:N\",\n      \"optionality_from\": \"optional\",\n      \"optionality_to\": \"mandatory\",\n      \"ambiguity_reason\": \"\"\n    }\n  ],\n  \"unreadable_or_ambiguous_elements\": [\n    {\n      \"id\": \"amb_1\",\n      \"element_type\": \"cardinality\",\n      \"target\": \"teaches\",\n      \"description\": \"Overlapping 1 and N labels near Course edge\",\n      \"suggested_options\": [\"1:N\", \"M:N\", \"1:1\"]\n    }\n  ]\n}\n\nSTRICT RULES:\n1. Allowed PostgreSQL attribute types: INTEGER, BIGINT, SMALLINT, SERIAL, BIGSERIAL, VARCHAR(n), CHAR(n), TEXT, NUMERIC(p,s), BOOLEAN, DATE, TIMESTAMP, TIMESTAMPTZ, FLOAT, REAL, DOUBLE PRECISION, UUID. If no type is written in the sketch, set type=null.\n2. Do NOT invent missing primary keys, entity names, attributes, or cardinalities.\n3. If a label is blurry, occluded by glare, or missing, set primary_key=false / cardinality=null and record it in unreadable_or_ambiguous_elements.\n4. If the image is severely blurry or unreadable overall, set image_quality.readable=false, confidence < 0.45, and explain why in rejection_reason.",
         "options": {
           "detail": "high",
           "maxTokens": 4096
@@ -123,8 +243,8 @@
       "type": "@n8n/n8n-nodes-langchain.openAi",
       "typeVersion": 1.8,
       "position": [
-        1000,
-        60
+        1220,
+        220
       ],
       "onError": "continueErrorOutput",
       "credentials": {
@@ -145,7 +265,7 @@
         },
         "inputType": "binary",
         "binaryPropertyName": "file",
-        "text": "You are an expert Chen-notation ER diagram vision extractor.\nInspect the uploaded ER diagram image carefully and return ONLY raw valid JSON (no markdown fences, no commentary) with this exact structure:\n{\n  \"image_quality\": {\n    \"readable\": true,\n    \"confidence\": 0.92,\n    \"blur_or_glare_detected\": false,\n    \"rejection_reason\": \"\"\n  },\n  \"entities\": [\n    {\n      \"name\": \"student\",\n      \"primary_key\": \"student_id\",\n      \"primary_key_explicit\": true,\n      \"attributes\": [\n        { \"name\": \"student_id\", \"data_type\": \"INTEGER\", \"nullable\": false, \"unique\": true, \"is_primary_key\": true, \"is_foreign_key\": false, \"confidence\": 0.95 }\n      ],\n      \"ambiguities\": []\n    }\n  ],\n  \"relationships\": [\n    {\n      \"name\": \"enrolls\",\n      \"from_entity\": \"student\",\n      \"to_entity\": \"course\",\n      \"cardinality\": \"M:N\",\n      \"optionality_from\": \"optional\",\n      \"optionality_to\": \"mandatory\",\n      \"foreign_key_hint\": \"\",\n      \"confidence\": 0.9,\n      \"ambiguity_reason\": \"\"\n    }\n  ],\n  \"unreadable_or_ambiguous_elements\": [\n    {\n      \"id\": \"amb_1\",\n      \"element_type\": \"cardinality\",\n      \"target\": \"teaches\",\n      \"description\": \"Overlapping 1 and N labels near COURSE edge\",\n      \"suggested_options\": [\"1:N\", \"M:N\", \"1:1\"]\n    }\n  ]\n}\n\nSTRICT RULES:\n1. Do NOT invent missing primary keys, entity names, attributes, or cardinalities.\n2. If a label is blurry, occluded by glare, or missing, set primary_key=null / cardinality=null and record it in unreadable_or_ambiguous_elements.\n3. If the image is severely blurry or unreadable overall, set image_quality.readable=false, low confidence (<0.45), and explain why in rejection_reason.",
+        "text": "You are an expert Chen-notation ER diagram vision extractor.\nInspect the uploaded ER diagram image carefully and return ONLY raw valid JSON (no markdown fences, no commentary) matching this exact schema:\n{\n  \"image_quality\": {\n    \"readable\": true,\n    \"confidence\": 0.92,\n    \"blur_or_glare_detected\": false,\n    \"rejection_reason\": \"\"\n  },\n  \"entities\": [\n    {\n      \"name\": \"Student\",\n      \"attributes\": [\n        { \"name\": \"student_id\", \"type\": \"INTEGER\", \"primary_key\": true, \"nullable\": false, \"unique\": false },\n        { \"name\": \"name\", \"type\": \"VARCHAR(120)\", \"primary_key\": false, \"nullable\": false, \"unique\": false }\n      ],\n      \"ambiguities\": []\n    }\n  ],\n  \"relationships\": [\n    {\n      \"name\": \"enrolls\",\n      \"entity_a\": \"Student\",\n      \"entity_b\": \"Course\",\n      \"cardinality\": \"M:N\",\n      \"optionality_from\": \"optional\",\n      \"optionality_to\": \"mandatory\",\n      \"ambiguity_reason\": \"\"\n    }\n  ],\n  \"unreadable_or_ambiguous_elements\": [\n    {\n      \"id\": \"amb_1\",\n      \"element_type\": \"cardinality\",\n      \"target\": \"teaches\",\n      \"description\": \"Overlapping 1 and N labels near Course edge\",\n      \"suggested_options\": [\"1:N\", \"M:N\", \"1:1\"]\n    }\n  ]\n}\n\nSTRICT RULES:\n1. Allowed PostgreSQL attribute types: INTEGER, BIGINT, SMALLINT, SERIAL, BIGSERIAL, VARCHAR(n), CHAR(n), TEXT, NUMERIC(p,s), BOOLEAN, DATE, TIMESTAMP, TIMESTAMPTZ, FLOAT, REAL, DOUBLE PRECISION, UUID. If no type is written in the sketch, set type=null.\n2. Do NOT invent missing primary keys, entity names, attributes, or cardinalities.\n3. If a label is blurry, occluded by glare, or missing, set primary_key=false / cardinality=null and record it in unreadable_or_ambiguous_elements.\n4. If the image is severely blurry or unreadable overall, set image_quality.readable=false, confidence < 0.45, and explain why in rejection_reason.",
         "options": {}
       },
       "id": "d1e0d86d-61e4-57ff-b439-72dddd860338",
@@ -153,8 +273,8 @@
       "type": "@n8n/n8n-nodes-langchain.googleGemini",
       "typeVersion": 1,
       "position": [
-        1000,
-        300
+        1220,
+        420
       ],
       "onError": "continueErrorOutput",
       "credentials": {
@@ -167,29 +287,29 @@
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Handle Vision API / Credential / Network errors cleanly\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Validate Input & Init State').last().json;\nconst state = structuredClone(prev.state);\nconst errItem = $input.first()?.json || {};\n\nconst rawMsg =\n  errItem.error?.message ||\n  errItem.message ||\n  errItem.description ||\n  'Vision-capable model failed to analyze the uploaded ER diagram.';\n\nstate.logs.push({\n  step: 'Vision Extraction Failed',\n  tool: 'vision_er_extractor',\n  message: String(rawMsg),\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      vision_ok: false,\n      error_response: {\n        status: 'error',\n        error_code: 'VISION_MODEL_ERROR',\n        job_id: state.job_id,\n        message: `Vision model could not process the diagram: ${rawMsg}`,\n        logs: state.logs,\n      },\n    },\n  },\n];"
+        "jsCode": "// Handle Vision API / Ollama / Credential / Network errors cleanly (no silent provider fallback)\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Validate Input & Init State').last().json;\nconst state = structuredClone(prev.state);\nconst errItem = $input.first()?.json || {};\nconst provider = state.vision_provider || getEnv('VISION_MODEL_PROVIDER', 'ollama');\n\nconst tryParseJson = (val) => {\n  if (!val) return null;\n  if (typeof val === 'object') return val;\n  if (typeof val === 'string') {\n    const trimmed = val.trim();\n    const idx = trimmed.indexOf('{');\n    if (idx !== -1) {\n      try { return JSON.parse(trimmed.slice(idx)); } catch { /* ignore */ }\n    }\n  }\n  return null;\n};\n\nconst errBody =\n  tryParseJson(errItem.error?.response?.data) ||\n  tryParseJson(errItem.error?.context?.data) ||\n  tryParseJson(errItem.response?.data) ||\n  tryParseJson(errItem.error?.description) ||\n  tryParseJson(errItem.error?.message) ||\n  null;\n\nconst httpCode = errItem.error?.httpCode || errItem.error?.statusCode || errItem.statusCode || null;\nconst rawMsg = String(\n  errBody?.error ||\n    errBody?.message ||\n    errItem.error?.message ||\n    errItem.message ||\n    errItem.description ||\n    'Vision-capable model failed to analyze the uploaded ER diagram.',\n);\n\nlet errorCode = 'VISION_MODEL_ERROR';\nlet userMsg = `Vision model (${provider}) could not process the diagram: ${rawMsg}`;\n\nif (/timed out|timeout|ETIMEDOUT|aborted/i.test(rawMsg) || httpCode === 504) {\n  errorCode = 'VISION_MODEL_TIMEOUT';\n  userMsg = `Vision model (${provider}) timed out while analyzing the ER diagram: ${rawMsg}`;\n} else if (\n  provider === 'ollama' &&\n  ((httpCode === null && !errBody) || /ECONNREFUSED|ENOTFOUND|ECONNRESET|fetch failed|connect|network|socket/i.test(rawMsg))\n) {\n  errorCode = 'OLLAMA_UNAVAILABLE';\n  userMsg = `Local Ollama runtime is unreachable at ${getEnv('OLLAMA_BASE_URL', 'http://ollama:11434')}. Ensure Ollama is running and reachable (${rawMsg}).`;\n} else if (httpCode === 404 || /model .* not found|not found/i.test(rawMsg)) {\n  errorCode = 'MODEL_NOT_INSTALLED';\n  const modelName = provider === 'ollama' ? getEnv('OLLAMA_VISION_MODEL', 'qwen2.5vl:7b') : provider;\n  userMsg = `Configured vision model \"${modelName}\" is not installed. ${provider === 'ollama' ? `Run \"ollama pull ${modelName}\" and retry.` : rawMsg}`;\n} else if (/does not support images|missing image|not a vision|multimodal/i.test(rawMsg)) {\n  errorCode = 'VISION_NOT_SUPPORTED_BY_MODEL';\n  userMsg = `Selected model does not support image inputs (${rawMsg}). Configure a multimodal vision model such as qwen2.5vl:7b.`;\n} else if (/out of memory|insufficient memory|requires more system memory|oom|allocate/i.test(rawMsg)) {\n  errorCode = 'MODEL_RESOURCE_EXHAUSTED';\n  userMsg = `Insufficient memory to load the vision model (${rawMsg}). Try a smaller vision model such as qwen2.5vl:3b.`;\n}\n\nstate.logs.push({\n  step: 'Vision Extraction Failed',\n  tool: `${provider}_vision`,\n  message: `[${errorCode}] ${rawMsg}`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      vision_ok: false,\n      error_response: {\n        status: 'error',\n        error_code: errorCode,\n        provider,\n        ...(httpCode ? { http_status: httpCode } : {}),\n        job_id: state.job_id,\n        message: userMsg,\n        logs: state.logs,\n      },\n    },\n  },\n];"
       },
       "id": "da99ce78-7efe-5b3b-b8ed-1a5152737c47",
       "name": "Format Vision Error",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1260,
-        440
+        1860,
+        480
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Parse Vision model JSON output, apply image quality gate, and normalize ER structure\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Validate Input & Init State').last().json;\nconst state = structuredClone(prev.state);\nconst visionRaw = $input.first()?.json || {};\n\nconst extractRawText = (obj) => {\n  if (typeof obj === 'string') return obj;\n  if (typeof obj?.text === 'string') return obj.text;\n  if (typeof obj?.output === 'string') return obj.output;\n  if (typeof obj?.content === 'string') return obj.content;\n  if (typeof obj?.response === 'string') return obj.response;\n  if (Array.isArray(obj?.content?.parts) && typeof obj.content.parts[0]?.text === 'string') {\n    return obj.content.parts[0].text;\n  }\n  if (Array.isArray(obj?.candidates) && Array.isArray(obj.candidates[0]?.content?.parts)) {\n    return obj.candidates[0].content.parts.map((p) => p.text || '').join('\\n');\n  }\n  if (Array.isArray(obj?.choices) && typeof obj.choices[0]?.message?.content === 'string') {\n    return obj.choices[0].message.content;\n  }\n  if (typeof obj?.message?.content === 'string') return obj.message.content;\n  return JSON.stringify(obj);\n};\n\nconst parseJsonLoose = (rawText) => {\n  const cleaned = String(rawText || '').trim();\n  if (!cleaned) return null;\n  try {\n    return JSON.parse(cleaned);\n  } catch {\n    const fenced = cleaned.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n    if (fenced) {\n      try {\n        return JSON.parse(fenced[1].trim());\n      } catch {\n        // continue\n      }\n    }\n    const start = cleaned.indexOf('{');\n    const end = cleaned.lastIndexOf('}');\n    if (start !== -1 && end > start) {\n      try {\n        return JSON.parse(cleaned.slice(start, end + 1));\n      } catch {\n        return null;\n      }\n    }\n    return null;\n  }\n};\n\nlet parsed = null;\nif (visionRaw && Array.isArray(visionRaw.entities) && visionRaw.image_quality) {\n  parsed = visionRaw;\n} else {\n  parsed = parseJsonLoose(extractRawText(visionRaw));\n}\n\nif (!parsed || typeof parsed !== 'object') {\n  state.logs.push({\n    step: 'Vision Output Invalid',\n    tool: 'vision_er_extractor',\n    message: 'Vision model response could not be parsed as structured ER JSON.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        vision_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'INVALID_VISION_JSON',\n          job_id: state.job_id,\n          message: 'Vision model returned invalid or non-JSON ER extraction output. Please retry.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst minConfidence = Number(getEnv('MIN_VISION_CONFIDENCE', '0.45')) || 0.45;\nconst quality = parsed.image_quality || {};\nconst confidence = typeof quality.confidence === 'number' ? quality.confidence : 0.75;\nconst rawEntities = Array.isArray(parsed.entities) ? parsed.entities : [];\nconst rawRelationships = Array.isArray(parsed.relationships) ? parsed.relationships : [];\nconst rawAmbiguities = Array.isArray(parsed.unreadable_or_ambiguous_elements)\n  ? parsed.unreadable_or_ambiguous_elements\n  : [];\n\nif (\n  quality.readable === false ||\n  confidence < minConfidence ||\n  (rawEntities.length === 0 && quality.blur_or_glare_detected === true)\n) {\n  const reason =\n    quality.rejection_reason ||\n    `Measured diagram readability confidence ${Math.round(confidence * 100)}% (minimum ${Math.round(minConfidence * 100)}%).`;\n  state.logs.push({\n    step: 'Quality Gate Rejected',\n    tool: 'workflow_guard',\n    message: reason,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        vision_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'BLURRY_OR_UNREADABLE_IMAGE',\n          job_id: state.job_id,\n          message: `Diagram image was rejected because it could not be read reliably (${reason}). Please upload a clear, evenly lit photo of your ER diagram.`,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\n// Normalize without inventing missing keys or cardinalities\nconst entities = rawEntities\n  .filter((e) => e && typeof e === 'object' && String(e.name || '').trim())\n  .map((e) => {\n    const attrs = Array.isArray(e.attributes)\n      ? e.attributes\n          .map((a) => {\n            if (typeof a === 'string') {\n              return { name: a.trim(), data_type: null, nullable: true, unique: false, is_primary_key: false, is_foreign_key: false };\n            }\n            if (a && typeof a === 'object' && String(a.name || '').trim()) {\n              return {\n                name: String(a.name).trim(),\n                data_type: a.data_type ? String(a.data_type).trim() : null,\n                nullable: typeof a.nullable === 'boolean' ? a.nullable : !a.is_primary_key,\n                unique: Boolean(a.unique),\n                is_primary_key: Boolean(a.is_primary_key),\n                is_foreign_key: Boolean(a.is_foreign_key),\n              };\n            }\n            return null;\n          })\n          .filter(Boolean)\n      : [];\n\n    return {\n      name: String(e.name).trim(),\n      primary_key: e.primary_key ? String(e.primary_key).trim() : null,\n      primary_key_explicit: typeof e.primary_key_explicit === 'boolean' ? e.primary_key_explicit : Boolean(e.primary_key),\n      attributes: attrs,\n      ambiguities: Array.isArray(e.ambiguities) ? e.ambiguities : [],\n    };\n  });\n\nconst relationships = rawRelationships\n  .filter((r) => r && typeof r === 'object')\n  .map((r) => ({\n    name: r.name ? String(r.name).trim() : '',\n    from: String(r.from_entity ?? r.from ?? '').trim(),\n    to: String(r.to_entity ?? r.to ?? '').trim(),\n    cardinality: r.cardinality ? String(r.cardinality).trim() : null,\n    optionality_from: r.optionality_from ? String(r.optionality_from).trim() : null,\n    optionality_to: r.optionality_to ? String(r.optionality_to).trim() : null,\n    foreign_key_hint: r.foreign_key_hint ? String(r.foreign_key_hint).trim() : null,\n    ambiguity_reason: r.ambiguity_reason ? String(r.ambiguity_reason).trim() : null,\n  }));\n\nstate.er_model = { entities, relationships };\nstate.vision_ambiguities = rawAmbiguities;\n\nstate.logs.push({\n  step: 'Vision Extraction',\n  tool: 'vision_er_extractor',\n  message: `Extracted ${entities.length} entities and ${relationships.length} relationships (confidence ${Math.round(confidence * 100)}%, ${rawAmbiguities.length} flagged ambiguities).`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      vision_ok: true,\n      state,\n    },\n  },\n];"
+        "jsCode": "// Parse Vision model JSON output (Ollama / Gemini / OpenAI), apply image quality gate, and normalize ER structure\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Validate Input & Init State').last().json;\nconst state = structuredClone(prev.state);\nconst visionRaw = $input.first()?.json || {};\nconst provider = state.vision_provider || getEnv('VISION_MODEL_PROVIDER', 'ollama');\n\n// Handle explicit error fields returned in HTTP 200 JSON (e.g. Ollama error object)\nif (visionRaw && typeof visionRaw.error === 'string' && visionRaw.error.trim()) {\n  const rawErr = visionRaw.error.trim();\n  const isNotFound = /not found/i.test(rawErr);\n  const isOom = /memory|oom|allocate/i.test(rawErr);\n  const isNoVision = /does not support images|vision/i.test(rawErr);\n  const code = isNotFound\n    ? 'MODEL_NOT_INSTALLED'\n    : isOom\n    ? 'MODEL_RESOURCE_EXHAUSTED'\n    : isNoVision\n    ? 'VISION_NOT_SUPPORTED_BY_MODEL'\n    : 'VISION_MODEL_ERROR';\n\n  state.logs.push({\n    step: 'Vision Extraction Failed',\n    tool: `${provider}_vision`,\n    message: `[${code}] ${rawErr}`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        vision_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: code,\n          provider,\n          job_id: state.job_id,\n          message: rawErr,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst extractRawText = (obj) => {\n  if (typeof obj === 'string') return obj;\n  // Ollama /api/chat returns { message: { role: \"assistant\", content: \"...\" } }\n  if (typeof obj?.message?.content === 'string') return obj.message.content;\n  if (typeof obj?.text === 'string') return obj.text;\n  if (typeof obj?.output === 'string') return obj.output;\n  if (typeof obj?.content === 'string') return obj.content;\n  if (typeof obj?.response === 'string') return obj.response;\n  if (Array.isArray(obj?.content?.parts) && typeof obj.content.parts[0]?.text === 'string') {\n    return obj.content.parts[0].text;\n  }\n  if (Array.isArray(obj?.candidates) && Array.isArray(obj.candidates[0]?.content?.parts)) {\n    return obj.candidates[0].content.parts.map((p) => p.text || '').join('\\n');\n  }\n  if (Array.isArray(obj?.choices) && typeof obj.choices[0]?.message?.content === 'string') {\n    return obj.choices[0].message.content;\n  }\n  return JSON.stringify(obj);\n};\n\nconst parseJsonLoose = (rawText) => {\n  // Strip any <think>...</think> blocks emitted by reasoning models before JSON extraction\n  const cleaned = String(rawText || '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '').trim();\n  if (!cleaned) return null;\n  try {\n    return JSON.parse(cleaned);\n  } catch {\n    const fenced = cleaned.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n    if (fenced) {\n      try {\n        return JSON.parse(fenced[1].trim());\n      } catch {\n        // continue\n      }\n    }\n    const start = cleaned.indexOf('{');\n    const end = cleaned.lastIndexOf('}');\n    if (start !== -1 && end > start) {\n      try {\n        return JSON.parse(cleaned.slice(start, end + 1));\n      } catch {\n        return null;\n      }\n    }\n    return null;\n  }\n};\n\nlet parsed = null;\nif (visionRaw && Array.isArray(visionRaw.entities) && visionRaw.image_quality) {\n  parsed = visionRaw;\n} else {\n  parsed = parseJsonLoose(extractRawText(visionRaw));\n}\n\nif (!parsed || typeof parsed !== 'object') {\n  state.logs.push({\n    step: 'Vision Output Invalid',\n    tool: `${provider}_vision`,\n    message: 'Vision model response could not be parsed as structured ER JSON.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        vision_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'INVALID_VISION_JSON',\n          provider,\n          job_id: state.job_id,\n          message: 'Vision model returned invalid or non-JSON ER extraction output. Please retry.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst minConfidence = Number(getEnv('MIN_VISION_CONFIDENCE', '0.45')) || 0.45;\nconst quality = parsed.image_quality || {};\nconst confidence = typeof quality.confidence === 'number' ? quality.confidence : 0.75;\nconst rawEntities = Array.isArray(parsed.entities) ? parsed.entities : [];\nconst rawRelationships = Array.isArray(parsed.relationships) ? parsed.relationships : [];\nconst rawAmbiguities = Array.isArray(parsed.unreadable_or_ambiguous_elements)\n  ? parsed.unreadable_or_ambiguous_elements\n  : [];\n\nif (\n  quality.readable === false ||\n  confidence < minConfidence ||\n  (rawEntities.length === 0 && quality.blur_or_glare_detected === true)\n) {\n  const reason =\n    quality.rejection_reason ||\n    `Measured diagram readability confidence ${Math.round(confidence * 100)}% (minimum ${Math.round(minConfidence * 100)}%).`;\n  state.logs.push({\n    step: 'Quality Gate Rejected',\n    tool: 'workflow_guard',\n    message: reason,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        vision_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'BLURRY_OR_UNREADABLE_IMAGE',\n          job_id: state.job_id,\n          message: `Diagram image was rejected because it could not be read reliably (${reason}). Please upload a clear, evenly lit photo of your ER diagram.`,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst entities = rawEntities\n  .filter((e) => e && typeof e === 'object' && String(e.name || '').trim())\n  .map((e) => {\n    const entityPkName = e.primary_key ? String(e.primary_key).trim() : null;\n    const attrs = Array.isArray(e.attributes)\n      ? e.attributes\n          .map((a) => {\n            if (typeof a === 'string') {\n              const name = a.trim();\n              const isPk = Boolean(entityPkName && name.toLowerCase() === entityPkName.toLowerCase());\n              return { name, type: null, primary_key: isPk, nullable: !isPk, unique: false };\n            }\n            if (a && typeof a === 'object' && String(a.name || '').trim()) {\n              const name = String(a.name).trim();\n              const isPk = Boolean(\n                a.primary_key ?? a.is_primary_key ?? (entityPkName && name.toLowerCase() === entityPkName.toLowerCase()),\n              );\n              const rawType = a.type ?? a.data_type ?? null;\n              return {\n                name,\n                type: rawType ? String(rawType).trim() : null,\n                primary_key: isPk,\n                nullable: typeof a.nullable === 'boolean' ? a.nullable : !isPk,\n                unique: Boolean(a.unique),\n              };\n            }\n            return null;\n          })\n          .filter(Boolean)\n      : [];\n\n    const hasPkAttr = attrs.some((a) => a.primary_key);\n    return {\n      name: String(e.name).trim(),\n      primary_key: hasPkAttr ? attrs.find((a) => a.primary_key).name : entityPkName,\n      attributes: attrs,\n      ambiguities: Array.isArray(e.ambiguities) ? e.ambiguities : [],\n    };\n  });\n\nconst relationships = rawRelationships\n  .filter((r) => r && typeof r === 'object')\n  .map((r) => ({\n    name: r.name ? String(r.name).trim() : '',\n    entity_a: String(r.entity_a ?? r.from_entity ?? r.from ?? '').trim(),\n    entity_b: String(r.entity_b ?? r.to_entity ?? r.to ?? '').trim(),\n    cardinality: r.cardinality ? String(r.cardinality).trim() : null,\n    junction_table_name: r.junction_table_name ? String(r.junction_table_name).trim() : null,\n    fk_side: r.fk_side || null,\n    on_delete: r.on_delete || null,\n    ambiguity_reason: r.ambiguity_reason ? String(r.ambiguity_reason).trim() : null,\n  }));\n\nstate.er_model = { entities, relationships };\nstate.vision_ambiguities = rawAmbiguities;\n\nstate.logs.push({\n  step: 'Vision Extraction',\n  tool: `${provider}_vision`,\n  message: `Extracted ${entities.length} entities and ${relationships.length} relationships (confidence ${Math.round(confidence * 100)}%, ${rawAmbiguities.length} flagged ambiguities).`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      vision_ok: true,\n      state,\n    },\n  },\n];"
       },
       "id": "c0efa862-57d6-561b-bd40-8cea0327c284",
       "name": "Normalize Vision & ER Model",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1260,
-        180
+        1860,
+        220
       ]
     },
     {
@@ -222,22 +342,123 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        1500,
-        180
+        2100,
+        220
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Converge initial extraction, clarification answers, and self-repair context before AI Agent\nconst item = $input.first()?.json || {};\nconst state = structuredClone(item.state);\n\n// Never include internal_db_url or secrets in AI Agent context\nconst agentContext = {\n  project_id: state.project_id,\n  mode: state.mode,\n  target_schema: state.target_schema,\n  change_notes: state.notes || '',\n  clarification_round: state.clarification_round,\n  max_clarification_rounds: state.max_clarification_rounds,\n  er_model: state.er_model,\n  vision_ambiguities: state.vision_ambiguities || [],\n  clarification_history: state.clarification_history || [],\n  repair_context: state.repair_context || null,\n};\n\nreturn [\n  {\n    json: {\n      state,\n      agent_prompt_text:\n        'Audit the following extracted ER model, apply any user clarifications or repair feedback, and output the validated decision JSON:\\n\\n' +\n        JSON.stringify(agentContext, null, 2),\n    },\n  },\n];"
+        "jsCode": "// Converge initial extraction, clarification answers, and self-repair context before AI Agent / Reasoning\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst item = $input.first()?.json || {};\nconst state = structuredClone(item.state);\nconst agentProvider = (state.agent_provider || getEnv('AGENT_MODEL_PROVIDER', 'ollama')).trim().toLowerCase();\n\n// Never include internal_db_url or secrets in AI Agent context\nconst agentContext = {\n  project_id: state.project_id,\n  mode: state.mode,\n  target_schema: state.target_schema,\n  change_notes: state.notes || '',\n  clarification_round: state.clarification_round,\n  max_clarification_rounds: state.max_clarification_rounds,\n  er_model: state.er_model,\n  vision_ambiguities: state.vision_ambiguities || [],\n  clarification_history: state.clarification_history || [],\n  repair_context: state.repair_context || null,\n};\n\nreturn [\n  {\n    json: {\n      state,\n      agent_provider: agentProvider,\n      agent_prompt_text:\n        'Audit the following extracted ER model, apply any user clarifications or repair feedback, and output the validated decision JSON compatible with the backend ERModelInput schema:\\n\\n' +\n        JSON.stringify(agentContext, null, 2),\n    },\n  },\n];"
       },
       "id": "ec114101-7d93-5f3e-9d8a-16dd309dfb53",
       "name": "Prepare Agent Input",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1760,
-        180
+        2360,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "agent-ollama-check",
+              "leftValue": "={{ $json.agent_provider || 'ollama' }}",
+              "rightValue": "ollama",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "82f90e74-8d8e-58d3-ba59-6dd7ab1a21e8",
+      "name": "Is Agent Provider Ollama?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2600,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Build Ollama /api/chat structured JSON reasoning request (no external fallback)\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst prev = $('Prepare Agent Input').last().json;\nconst model = getEnv('OLLAMA_AGENT_MODEL', 'qwen3:8b').trim();\nconst systemMessage = \"You are the Sketch2Schema ER Model Auditor & Clarification Planner.\\nYour output must conform strictly to the backend ERModelInput contract.\\n\\nResponsibilities:\\n1. Check entity consistency and normalize valid PostgreSQL identifiers (^[a-zA-Z_][a-zA-Z0-9_]{0,62}$).\\n2. Verify every entity has at least one attribute with primary_key=true.\\n3. Verify every relationship uses entity_a and entity_b matching entity names and valid cardinality (1:1, 1:N, N:1, or M:N).\\n4. Ensure every attribute has a valid PostgreSQL type from this whitelist ONLY: INTEGER, BIGINT, SMALLINT, SERIAL, BIGSERIAL, VARCHAR(n), CHAR(n), TEXT, NUMERIC(p,s), BOOLEAN, DATE, TIMESTAMP, TIMESTAMPTZ, FLOAT, REAL, DOUBLE PRECISION, UUID.\\n5. Incorporate any user answers from clarification_history deterministically.\\n6. If repair_context is present (after execution/verification failure), modify validated_er_model to resolve the backend error or failed verification check and set decision='ready_for_preview'.\\n7. NEVER invent missing primary keys or ambiguous cardinalities silently. If unclear and clarification_round < max_clarification_rounds, set decision='needs_clarification' with concise 'choice' or 'text' questions.\\n8. NEVER generate or execute SQL statements directly.\\n9. Return ONLY raw valid JSON matching the required schema.\";\nconst outputSchema = {\"type\": \"object\", \"properties\": {\"decision\": {\"type\": \"string\", \"enum\": [\"needs_clarification\", \"ready_for_preview\", \"error\"]}, \"reasoning\": {\"type\": \"string\"}, \"questions\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"id\": {\"type\": \"string\"}, \"question\": {\"type\": \"string\"}, \"type\": {\"type\": \"string\", \"enum\": [\"choice\", \"text\"]}, \"options\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"id\", \"question\", \"type\"]}}, \"warnings\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"validated_er_model\": {\"type\": \"object\", \"properties\": {\"entities\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"attributes\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"type\": {\"type\": \"string\"}, \"primary_key\": {\"type\": \"boolean\"}, \"nullable\": {\"type\": \"boolean\"}, \"unique\": {\"type\": \"boolean\"}}, \"required\": [\"name\", \"type\", \"primary_key\"]}}}, \"required\": [\"name\", \"attributes\"]}}, \"relationships\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"entity_a\": {\"type\": \"string\"}, \"entity_b\": {\"type\": \"string\"}, \"cardinality\": {\"type\": \"string\"}, \"junction_table_name\": {\"type\": \"string\"}, \"fk_side\": {\"type\": \"string\"}, \"on_delete\": {\"type\": \"string\"}}, \"required\": [\"entity_a\", \"entity_b\", \"cardinality\"]}}}, \"required\": [\"entities\", \"relationships\"]}, \"error_message\": {\"type\": \"string\"}}, \"required\": [\"decision\", \"reasoning\", \"questions\", \"warnings\", \"validated_er_model\"]};\n\nreturn [\n  {\n    json: {\n      state: prev.state,\n      ollama_agent_model: model,\n      ollama_agent_request: {\n        model,\n        stream: false,\n        think: false,\n        format: outputSchema,\n        options: {\n          temperature: 0.1,\n          num_ctx: 8192,\n        },\n        messages: [\n          {\n            role: 'system',\n            content: systemMessage,\n          },\n          {\n            role: 'user',\n            content: prev.agent_prompt_text,\n          },\n        ],\n      },\n    },\n  },\n];"
+      },
+      "id": "6fcee316-6c0e-5542-9406-2f05548101cf",
+      "name": "Prepare Ollama Agent Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2840,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ((typeof $env !== 'undefined' && $env.OLLAMA_BASE_URL) ? $env.OLLAMA_BASE_URL : 'http://ollama:11434').replace(/\\/+$/, '') + '/api/chat' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ollama_agent_request) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "aaa24969-7b52-5fe4-b3f7-afefd8f1986c",
+      "name": "Agent: Ollama ER Auditor",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3080,
+        40
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "agent-cloud-check",
+              "leftValue": "={{ $json.agent_provider || 'gemini' }}",
+              "rightValue": "openai",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "476d6d3f-50d7-5571-adcd-80453aa9eff4",
+      "name": "Select Cloud Agent Provider",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2840,
+        320
       ]
     },
     {
@@ -246,7 +467,62 @@
         "text": "={{ $json.agent_prompt_text }}",
         "hasOutputParser": true,
         "options": {
-          "systemMessage": "You are the Sketch2Schema ER Model Auditor & Clarification Planner.\nYour responsibilities:\n1. Check entity consistency and normalize snake_case PostgreSQL identifiers.\n2. Verify every entity has an explicit, unambiguous primary key.\n3. Verify every relationship references valid extracted entities and has an unambiguous cardinality (1:1, 1:N, N:1, or M:N) and optionality.\n4. Detect ambiguous attributes, missing data types where needed, or PostgreSQL reserved keyword naming conflicts (e.g., order, user, group).\n5. Incorporate any user answers from clarification_history deterministically.\n6. If repair_context is present, fix the ER model issue described in repair_context (e.g., rename reserved keyword table 'order' to 'orders' or fix FK/PK mismatch) and set decision='ready_for_preview'.\n7. NEVER invent missing domain facts silently. If primary keys, endpoints, or cardinalities are unclear and clarification_round < max_clarification_rounds, set decision='needs_clarification' with concise 'choice' or 'text' questions.\n8. NEVER generate or execute SQL statements directly."
+          "systemMessage": "You are the Sketch2Schema ER Model Auditor & Clarification Planner.\nYour output must conform strictly to the backend ERModelInput contract.\n\nResponsibilities:\n1. Check entity consistency and normalize valid PostgreSQL identifiers (^[a-zA-Z_][a-zA-Z0-9_]{0,62}$).\n2. Verify every entity has at least one attribute with primary_key=true.\n3. Verify every relationship uses entity_a and entity_b matching entity names and valid cardinality (1:1, 1:N, N:1, or M:N).\n4. Ensure every attribute has a valid PostgreSQL type from this whitelist ONLY: INTEGER, BIGINT, SMALLINT, SERIAL, BIGSERIAL, VARCHAR(n), CHAR(n), TEXT, NUMERIC(p,s), BOOLEAN, DATE, TIMESTAMP, TIMESTAMPTZ, FLOAT, REAL, DOUBLE PRECISION, UUID.\n5. Incorporate any user answers from clarification_history deterministically.\n6. If repair_context is present (after execution/verification failure), modify validated_er_model to resolve the backend error or failed verification check and set decision='ready_for_preview'.\n7. NEVER invent missing primary keys or ambiguous cardinalities silently. If unclear and clarification_round < max_clarification_rounds, set decision='needs_clarification' with concise 'choice' or 'text' questions.\n8. NEVER generate or execute SQL statements directly.\n9. Return ONLY raw valid JSON matching the required schema."
+        }
+      },
+      "id": "a6dd5cbc-68db-56df-8124-1c157056d3bf",
+      "name": "AI Agent: ER Auditor (OpenAI)",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.8,
+      "position": [
+        3080,
+        240
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "model": "={{ (typeof $env !== 'undefined' && $env.OPENAI_AGENT_MODEL) ? $env.OPENAI_AGENT_MODEL : 'gpt-4o-mini' }}",
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "id": "75b2210e-d246-5761-9be3-c97fb5674cd7",
+      "name": "OpenAI Chat Model (Agent)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [
+        2980,
+        460
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "CONFIGURE_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"decision\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"needs_clarification\",\n        \"ready_for_preview\",\n        \"error\"\n      ]\n    },\n    \"reasoning\": {\n      \"type\": \"string\"\n    },\n    \"questions\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"id\": {\n            \"type\": \"string\"\n          },\n          \"question\": {\n            \"type\": \"string\"\n          },\n          \"type\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"choice\",\n              \"text\"\n            ]\n          },\n          \"options\": {\n            \"type\": \"array\",\n            \"items\": {\n              \"type\": \"string\"\n            }\n          }\n        },\n        \"required\": [\n          \"id\",\n          \"question\",\n          \"type\"\n        ]\n      }\n    },\n    \"warnings\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"string\"\n      }\n    },\n    \"validated_er_model\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"entities\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"name\": {\n                \"type\": \"string\"\n              },\n              \"attributes\": {\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"object\",\n                  \"properties\": {\n                    \"name\": {\n                      \"type\": \"string\"\n                    },\n                    \"type\": {\n                      \"type\": \"string\"\n                    },\n                    \"primary_key\": {\n                      \"type\": \"boolean\"\n                    },\n                    \"nullable\": {\n                      \"type\": \"boolean\"\n                    },\n                    \"unique\": {\n                      \"type\": \"boolean\"\n                    }\n                  },\n                  \"required\": [\n                    \"name\",\n                    \"type\",\n                    \"primary_key\"\n                  ]\n                }\n              }\n            },\n            \"required\": [\n              \"name\",\n              \"attributes\"\n            ]\n          }\n        },\n        \"relationships\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"name\": {\n                \"type\": \"string\"\n              },\n              \"entity_a\": {\n                \"type\": \"string\"\n              },\n              \"entity_b\": {\n                \"type\": \"string\"\n              },\n              \"cardinality\": {\n                \"type\": \"string\"\n              },\n              \"junction_table_name\": {\n                \"type\": \"string\"\n              },\n              \"fk_side\": {\n                \"type\": \"string\"\n              },\n              \"on_delete\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"entity_a\",\n              \"entity_b\",\n              \"cardinality\"\n            ]\n          }\n        }\n      },\n      \"required\": [\n        \"entities\",\n        \"relationships\"\n      ]\n    },\n    \"error_message\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"decision\",\n    \"reasoning\",\n    \"questions\",\n    \"warnings\",\n    \"validated_er_model\"\n  ]\n}"
+      },
+      "id": "c59e0107-d89b-54c9-a45a-da146773830c",
+      "name": "Structured Output Parser (OpenAI)",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.2,
+      "position": [
+        3180,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.agent_prompt_text }}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "You are the Sketch2Schema ER Model Auditor & Clarification Planner.\nYour output must conform strictly to the backend ERModelInput contract.\n\nResponsibilities:\n1. Check entity consistency and normalize valid PostgreSQL identifiers (^[a-zA-Z_][a-zA-Z0-9_]{0,62}$).\n2. Verify every entity has at least one attribute with primary_key=true.\n3. Verify every relationship uses entity_a and entity_b matching entity names and valid cardinality (1:1, 1:N, N:1, or M:N).\n4. Ensure every attribute has a valid PostgreSQL type from this whitelist ONLY: INTEGER, BIGINT, SMALLINT, SERIAL, BIGSERIAL, VARCHAR(n), CHAR(n), TEXT, NUMERIC(p,s), BOOLEAN, DATE, TIMESTAMP, TIMESTAMPTZ, FLOAT, REAL, DOUBLE PRECISION, UUID.\n5. Incorporate any user answers from clarification_history deterministically.\n6. If repair_context is present (after execution/verification failure), modify validated_er_model to resolve the backend error or failed verification check and set decision='ready_for_preview'.\n7. NEVER invent missing primary keys or ambiguous cardinalities silently. If unclear and clarification_round < max_clarification_rounds, set decision='needs_clarification' with concise 'choice' or 'text' questions.\n8. NEVER generate or execute SQL statements directly.\n9. Return ONLY raw valid JSON matching the required schema."
         }
       },
       "id": "79d78206-0a25-5e12-9a57-0f7b46f0d9c3",
@@ -254,8 +530,8 @@
       "type": "@n8n/n8n-nodes-langchain.agent",
       "typeVersion": 1.8,
       "position": [
-        2020,
-        180
+        3080,
+        620
       ],
       "onError": "continueErrorOutput"
     },
@@ -271,8 +547,8 @@
       "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
       "typeVersion": 1,
       "position": [
-        1940,
-        420
+        2980,
+        840
       ],
       "credentials": {
         "googlePalmApi": {
@@ -284,43 +560,43 @@
     {
       "parameters": {
         "schemaType": "manual",
-        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"decision\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"needs_clarification\",\n        \"ready_for_preview\",\n        \"error\"\n      ]\n    },\n    \"reasoning\": {\n      \"type\": \"string\"\n    },\n    \"questions\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"id\": {\n            \"type\": \"string\"\n          },\n          \"question\": {\n            \"type\": \"string\"\n          },\n          \"type\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"choice\",\n              \"text\"\n            ]\n          },\n          \"options\": {\n            \"type\": \"array\",\n            \"items\": {\n              \"type\": \"string\"\n            }\n          }\n        },\n        \"required\": [\n          \"id\",\n          \"question\",\n          \"type\"\n        ]\n      }\n    },\n    \"warnings\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"string\"\n      }\n    },\n    \"validated_er_model\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"entities\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"name\": {\n                \"type\": \"string\"\n              },\n              \"primary_key\": {\n                \"type\": \"string\"\n              },\n              \"attributes\": {\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"object\",\n                  \"properties\": {\n                    \"name\": {\n                      \"type\": \"string\"\n                    },\n                    \"data_type\": {\n                      \"type\": \"string\"\n                    },\n                    \"nullable\": {\n                      \"type\": \"boolean\"\n                    },\n                    \"unique\": {\n                      \"type\": \"boolean\"\n                    }\n                  },\n                  \"required\": [\n                    \"name\"\n                  ]\n                }\n              }\n            },\n            \"required\": [\n              \"name\",\n              \"primary_key\",\n              \"attributes\"\n            ]\n          }\n        },\n        \"relationships\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"name\": {\n                \"type\": \"string\"\n              },\n              \"from\": {\n                \"type\": \"string\"\n              },\n              \"to\": {\n                \"type\": \"string\"\n              },\n              \"cardinality\": {\n                \"type\": \"string\"\n              },\n              \"optionality\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"from\",\n              \"to\",\n              \"cardinality\"\n            ]\n          }\n        }\n      },\n      \"required\": [\n        \"entities\",\n        \"relationships\"\n      ]\n    },\n    \"error_message\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"decision\",\n    \"reasoning\",\n    \"questions\",\n    \"warnings\",\n    \"validated_er_model\"\n  ]\n}"
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"decision\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"needs_clarification\",\n        \"ready_for_preview\",\n        \"error\"\n      ]\n    },\n    \"reasoning\": {\n      \"type\": \"string\"\n    },\n    \"questions\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"id\": {\n            \"type\": \"string\"\n          },\n          \"question\": {\n            \"type\": \"string\"\n          },\n          \"type\": {\n            \"type\": \"string\",\n            \"enum\": [\n              \"choice\",\n              \"text\"\n            ]\n          },\n          \"options\": {\n            \"type\": \"array\",\n            \"items\": {\n              \"type\": \"string\"\n            }\n          }\n        },\n        \"required\": [\n          \"id\",\n          \"question\",\n          \"type\"\n        ]\n      }\n    },\n    \"warnings\": {\n      \"type\": \"array\",\n      \"items\": {\n        \"type\": \"string\"\n      }\n    },\n    \"validated_er_model\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"entities\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"name\": {\n                \"type\": \"string\"\n              },\n              \"attributes\": {\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"object\",\n                  \"properties\": {\n                    \"name\": {\n                      \"type\": \"string\"\n                    },\n                    \"type\": {\n                      \"type\": \"string\"\n                    },\n                    \"primary_key\": {\n                      \"type\": \"boolean\"\n                    },\n                    \"nullable\": {\n                      \"type\": \"boolean\"\n                    },\n                    \"unique\": {\n                      \"type\": \"boolean\"\n                    }\n                  },\n                  \"required\": [\n                    \"name\",\n                    \"type\",\n                    \"primary_key\"\n                  ]\n                }\n              }\n            },\n            \"required\": [\n              \"name\",\n              \"attributes\"\n            ]\n          }\n        },\n        \"relationships\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"name\": {\n                \"type\": \"string\"\n              },\n              \"entity_a\": {\n                \"type\": \"string\"\n              },\n              \"entity_b\": {\n                \"type\": \"string\"\n              },\n              \"cardinality\": {\n                \"type\": \"string\"\n              },\n              \"junction_table_name\": {\n                \"type\": \"string\"\n              },\n              \"fk_side\": {\n                \"type\": \"string\"\n              },\n              \"on_delete\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"entity_a\",\n              \"entity_b\",\n              \"cardinality\"\n            ]\n          }\n        }\n      },\n      \"required\": [\n        \"entities\",\n        \"relationships\"\n      ]\n    },\n    \"error_message\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"decision\",\n    \"reasoning\",\n    \"questions\",\n    \"warnings\",\n    \"validated_er_model\"\n  ]\n}"
       },
       "id": "8099ea60-e2b6-5859-bf88-e5bb3f2b69a2",
       "name": "Structured Output Parser",
       "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
       "typeVersion": 1.2,
       "position": [
-        2140,
-        420
+        3180,
+        840
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Handle AI Agent / LLM / Output Parser failures cleanly\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Agent Input').last().json;\nconst state = structuredClone(prev.state);\nconst errItem = $input.first()?.json || {};\n\nconst rawMsg =\n  errItem.error?.message ||\n  errItem.message ||\n  'ER Auditor AI Agent failed to produce a valid structured decision.';\n\nstate.logs.push({\n  step: 'AI Agent Failed',\n  tool: 'er_auditor_agent',\n  message: String(rawMsg),\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      decision: 'error',\n      error_response: {\n        status: 'error',\n        error_code: 'AI_AGENT_ERROR',\n        job_id: state.job_id,\n        message: `AI Agent validation failed: ${rawMsg}`,\n        logs: state.logs,\n      },\n    },\n  },\n];"
+        "jsCode": "// Handle AI Agent / Ollama / LLM / Output Parser failures cleanly without silent fallback\nconst getEnv = (key, fallback) => {\n  try {\n    return (typeof $env !== 'undefined' && $env[key]) ? String($env[key]) : fallback;\n  } catch {\n    return fallback;\n  }\n};\n\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Agent Input').last().json;\nconst state = structuredClone(prev.state);\nconst errItem = $input.first()?.json || {};\nconst provider = state.agent_provider || getEnv('AGENT_MODEL_PROVIDER', 'ollama');\n\nconst tryParseJson = (val) => {\n  if (!val) return null;\n  if (typeof val === 'object') return val;\n  if (typeof val === 'string') {\n    const trimmed = val.trim();\n    const idx = trimmed.indexOf('{');\n    if (idx !== -1) {\n      try { return JSON.parse(trimmed.slice(idx)); } catch { /* ignore */ }\n    }\n  }\n  return null;\n};\n\nconst errBody =\n  tryParseJson(errItem.error?.response?.data) ||\n  tryParseJson(errItem.error?.context?.data) ||\n  tryParseJson(errItem.response?.data) ||\n  tryParseJson(errItem.error?.description) ||\n  tryParseJson(errItem.error?.message) ||\n  null;\n\nconst httpCode = errItem.error?.httpCode || errItem.error?.statusCode || errItem.statusCode || null;\nconst rawMsg = String(\n  errBody?.error ||\n    errBody?.message ||\n    errItem.error?.message ||\n    errItem.message ||\n    'ER Auditor AI Agent failed to produce a valid structured decision.',\n);\n\nlet errorCode = 'AI_AGENT_ERROR';\nlet userMsg = `AI Agent validation failed (${provider}): ${rawMsg}`;\n\nif (/timed out|timeout|ETIMEDOUT|aborted/i.test(rawMsg) || httpCode === 504) {\n  errorCode = 'AGENT_MODEL_TIMEOUT';\n  userMsg = `Reasoning model (${provider}) timed out: ${rawMsg}`;\n} else if (\n  provider === 'ollama' &&\n  ((httpCode === null && !errBody) || /ECONNREFUSED|ENOTFOUND|ECONNRESET|fetch failed|connect|network|socket/i.test(rawMsg))\n) {\n  errorCode = 'OLLAMA_UNAVAILABLE';\n  userMsg = `Local Ollama runtime is unreachable at ${getEnv('OLLAMA_BASE_URL', 'http://ollama:11434')} (${rawMsg}).`;\n} else if (httpCode === 404 || /model .* not found|not found/i.test(rawMsg)) {\n  errorCode = 'MODEL_NOT_INSTALLED';\n  const modelName = provider === 'ollama' ? getEnv('OLLAMA_AGENT_MODEL', 'qwen3:8b') : provider;\n  userMsg = `Configured reasoning model \"${modelName}\" is not installed. ${provider === 'ollama' ? `Run \"ollama pull ${modelName}\" and retry.` : rawMsg}`;\n} else if (/out of memory|insufficient memory|requires more system memory|oom|allocate/i.test(rawMsg)) {\n  errorCode = 'MODEL_RESOURCE_EXHAUSTED';\n  userMsg = `Insufficient memory to run reasoning model (${rawMsg}). Try a smaller model such as qwen3:4b.`;\n}\n\nstate.logs.push({\n  step: 'AI Agent Failed',\n  tool: `${provider}_agent`,\n  message: `[${errorCode}] ${rawMsg}`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      decision: 'error',\n      error_response: {\n        status: 'error',\n        error_code: errorCode,\n        provider,\n        ...(httpCode ? { http_status: httpCode } : {}),\n        job_id: state.job_id,\n        message: userMsg,\n        logs: state.logs,\n      },\n    },\n  },\n];"
       },
       "id": "10758d92-8c9b-51bb-b471-b9369ef30503",
       "name": "Format Agent Error",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2300,
-        420
+        3380,
+        520
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Deterministically validate AI Agent JSON output and enforce schema/SQL/loop guardrails\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Agent Input').last().json;\nconst state = structuredClone(prev.state);\nconst agentRaw = $input.first()?.json || {};\n\nlet parsed = agentRaw.output ?? agentRaw;\nif (typeof parsed === 'string') {\n  try {\n    parsed = JSON.parse(parsed);\n  } catch {\n    parsed = null;\n  }\n}\n\nconst buildError = (code, message) => {\n  state.logs.push({\n    step: 'ER Graph Validation Failed',\n    tool: 'er_graph_validator',\n    message,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        decision: 'error',\n        error_response: {\n          status: 'error',\n          error_code: code,\n          job_id: state.job_id,\n          message,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n};\n\nif (!parsed || typeof parsed !== 'object' || !parsed.decision) {\n  return buildError(\n    'INVALID_AGENT_JSON',\n    'AI Agent output did not conform to the required structured JSON schema.',\n  );\n}\n\nif (parsed.decision === 'error') {\n  return buildError(\n    'AGENT_REJECTED_MODEL',\n    parsed.error_message || parsed.reasoning || 'ER model could not be validated.',\n  );\n}\n\nconst rawModel = parsed.validated_er_model || state.er_model || { entities: [], relationships: [] };\nconst rawEntities = Array.isArray(rawModel.entities) ? rawModel.entities : [];\nconst rawRelationships = Array.isArray(rawModel.relationships) ? rawModel.relationships : [];\n\n// Guardrail: Ensure AI Agent never sneaks raw SQL statements into identifiers\nconst serializedModel = JSON.stringify(rawModel);\nif (/\\b(CREATE\\s+TABLE|DROP\\s+TABLE|ALTER\\s+TABLE|DELETE\\s+FROM|TRUNCATE)\\b/i.test(serializedModel)) {\n  return buildError(\n    'AGENT_SQL_POLICY_VIOLATION',\n    'AI Agent attempted to emit raw SQL statements instead of normalized ER model JSON.',\n  );\n}\n\nconst normalizeIdent = (v) =>\n  String(v ?? '')\n    .trim()\n    .toLowerCase()\n    .replace(/[^a-z0-9_]+/g, '_')\n    .replace(/^_+|_+$/g, '');\n\nconst entities = rawEntities\n  .filter((e) => e && typeof e === 'object' && normalizeIdent(e.name))\n  .map((e) => {\n    const name = normalizeIdent(e.name);\n    const pk = normalizeIdent(e.primary_key);\n    const attrs = Array.isArray(e.attributes)\n      ? e.attributes\n          .map((a) => {\n            if (typeof a === 'string') {\n              return { name: normalizeIdent(a), data_type: 'TEXT', nullable: normalizeIdent(a) !== pk, unique: false };\n            }\n            if (a && typeof a === 'object' && normalizeIdent(a.name)) {\n              const attrName = normalizeIdent(a.name);\n              return {\n                name: attrName,\n                data_type: a.data_type ? String(a.data_type).trim() : null,\n                nullable: typeof a.nullable === 'boolean' ? a.nullable : attrName !== pk,\n                unique: Boolean(a.unique),\n              };\n            }\n            return null;\n          })\n          .filter((a) => a && a.name)\n      : [];\n    return { name, primary_key: pk, attributes: attrs };\n  });\n\nconst entityNameSet = new Set(entities.map((e) => e.name));\nconst relationships = rawRelationships\n  .filter((r) => r && typeof r === 'object')\n  .map((r) => ({\n    name: String(r.name ?? '').trim(),\n    from: normalizeIdent(r.from),\n    to: normalizeIdent(r.to),\n    cardinality: String(r.cardinality ?? '').trim(),\n    optionality: r.optionality ? String(r.optionality).trim() : 'mandatory',\n  }));\n\nlet decision = parsed.decision === 'needs_clarification' ? 'needs_clarification' : 'ready_for_preview';\nconst questions = Array.isArray(parsed.questions) ? [...parsed.questions] : [];\nconst warnings = Array.isArray(parsed.warnings) ? parsed.warnings.map((w) => String(w)) : [];\n\n// Deterministic integrity checks: force clarification if PK or relationship endpoints/cardinalities are incomplete\nif (entities.length === 0) {\n  return buildError(\n    'NO_ENTITIES_FOUND',\n    'No valid entities were extracted from the ER diagram. Please upload a clearer diagram.',\n  );\n}\n\nconst shouldGuard = decision === 'ready_for_preview';\n\nconst missingPkEntities = entities.filter((e) => !e.primary_key);\nif (missingPkEntities.length > 0 && shouldGuard) {\n  decision = 'needs_clarification';\n  for (const ent of missingPkEntities) {\n    questions.push({\n      id: `pk_${ent.name}`,\n      question: `Entity \"${ent.name}\" has no clearly underlined primary key. Enter the primary key column name (e.g., ${ent.name}_id).`,\n      type: 'text',\n    });\n  }\n}\n\nconst validCards = new Set(['1:1', '1:N', 'N:1', 'M:N']);\nfor (let idx = 0; idx < relationships.length; idx += 1) {\n  const rel = relationships[idx];\n  if (!entityNameSet.has(rel.from) || !entityNameSet.has(rel.to)) {\n    if (shouldGuard) {\n      decision = 'needs_clarification';\n      questions.push({\n        id: `rel_endpoints_${idx}`,\n        question: `Relationship \"${rel.name || idx + 1}\" references unknown entities (\"${rel.from}\" -> \"${rel.to}\"). Specify the exact connected entity pair (e.g., entity_a -> entity_b).`,\n        type: 'text',\n      });\n    }\n  }\n  if (!validCards.has(rel.cardinality) && shouldGuard) {\n    decision = 'needs_clarification';\n    questions.push({\n      id: `rel_card_${idx}_${rel.from}_${rel.to}`,\n      question: `What is the intended cardinality for relationship \"${rel.name || `${rel.from} -> ${rel.to}`}\" between ${rel.from} and ${rel.to}?`,\n      type: 'choice',\n      options: ['1:N', 'M:N', '1:1'],\n    });\n  }\n}\n\n// Enforce maximum clarification rounds to avoid infinite user loops\nif (decision === 'needs_clarification' && state.clarification_round >= state.max_clarification_rounds) {\n  return buildError(\n    'MAX_CLARIFICATION_ROUNDS_EXCEEDED',\n    `Reached the maximum of ${state.max_clarification_rounds} clarification rounds with unresolved ambiguities remaining.`,\n  );\n}\n\n// Check PostgreSQL reserved keywords as non-fatal warnings for SQL approval transparency\nconst PG_RESERVED = new Set(['order', 'user', 'group', 'table', 'select', 'default', 'check', 'constraint', 'index']);\nfor (const ent of entities) {\n  if (PG_RESERVED.has(ent.name)) {\n    const warn = `Entity name \"${ent.name}\" is a PostgreSQL reserved keyword and may require quoting or renaming.`;\n    if (!warnings.includes(warn)) warnings.push(warn);\n  }\n}\n\nstate.er_model = { entities, relationships };\nstate.er_summary = {\n  entities: entities.map((e) => ({\n    name: e.name,\n    primary_key: e.primary_key || 'id',\n    attributes: e.attributes.map((a) => a.name),\n  })),\n  relationships: relationships.map((r) => ({\n    from: r.from,\n    to: r.to,\n    cardinality: r.cardinality || 'unknown',\n  })),\n};\nstate.warnings = warnings;\nstate.pending_questions = questions.slice(0, 6).map((q, i) => ({\n  id: String(q.id || `q_${state.clarification_round + 1}_${i + 1}`),\n  question: String(q.question || 'Please clarify this ER diagram element.'),\n  type: q.type === 'choice' && Array.isArray(q.options) && q.options.length > 0 ? 'choice' : 'text',\n  ...(q.type === 'choice' && Array.isArray(q.options) && q.options.length > 0\n    ? { options: q.options.map((o) => String(o)) }\n    : {}),\n}));\n\nstate.logs.push({\n  step: 'ER Graph Validation',\n  tool: 'er_auditor_agent',\n  message:\n    decision === 'needs_clarification'\n      ? `Detected ${state.pending_questions.length} ambiguity item(s) requiring human clarification (round ${state.clarification_round + 1}/${state.max_clarification_rounds}).`\n      : `Validated ${entities.length} entities and ${relationships.length} relationships. Ready for backend SQL preview.`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      decision,\n      state,\n    },\n  },\n];"
+        "jsCode": "// Deterministically validate AI Agent JSON output (Ollama / Gemini / OpenAI) against backend ERModelInput rules & guardrails\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Agent Input').last().json;\nconst state = structuredClone(prev.state);\nconst agentRaw = $input.first()?.json || {};\nconst provider = state.agent_provider || 'ollama';\n\nconst buildError = (code, message) => {\n  state.logs.push({\n    step: 'ER Graph Validation Failed',\n    tool: 'er_graph_validator',\n    message,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        decision: 'error',\n        error_response: {\n          status: 'error',\n          error_code: code,\n          provider,\n          job_id: state.job_id,\n          message,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n};\n\n// Catch inline Ollama error object if returned in HTTP 200 JSON\nif (agentRaw && typeof agentRaw.error === 'string' && agentRaw.error.trim()) {\n  const errStr = agentRaw.error.trim();\n  const code = /not found/i.test(errStr)\n    ? 'MODEL_NOT_INSTALLED'\n    : /memory|oom|allocate/i.test(errStr)\n    ? 'MODEL_RESOURCE_EXHAUSTED'\n    : 'AI_AGENT_ERROR';\n  return buildError(code, errStr);\n}\n\nconst parseLoose = (val) => {\n  if (!val) return null;\n  if (typeof val === 'object' && val.decision) return val;\n  const cleaned = String(val).replace(/<think>[\\s\\S]*?<\\/think>/gi, '').trim();\n  try {\n    return JSON.parse(cleaned);\n  } catch {\n    const fenced = cleaned.match(/```(?:json)?\\s*([\\s\\S]*?)```/i);\n    if (fenced) {\n      try { return JSON.parse(fenced[1].trim()); } catch { /* ignore */ }\n    }\n    const start = cleaned.indexOf('{');\n    const end = cleaned.lastIndexOf('}');\n    if (start !== -1 && end > start) {\n      try { return JSON.parse(cleaned.slice(start, end + 1)); } catch { return null; }\n    }\n    return null;\n  }\n};\n\n// LangChain Agent outputs $json.output; Ollama /api/chat outputs $json.message.content\nlet parsed = agentRaw.output ?? agentRaw.message?.content ?? agentRaw.response ?? agentRaw.text ?? agentRaw;\nparsed = parseLoose(parsed);\n\nif (!parsed || typeof parsed !== 'object' || !parsed.decision) {\n  return buildError(\n    'INVALID_AGENT_JSON',\n    'AI Agent output did not conform to the required structured JSON schema.',\n  );\n}\n\nif (parsed.decision === 'error') {\n  return buildError(\n    'AGENT_REJECTED_MODEL',\n    parsed.error_message || parsed.reasoning || 'ER model could not be validated.',\n  );\n}\n\nconst rawModel = parsed.validated_er_model || state.er_model || { entities: [], relationships: [] };\nconst rawEntities = Array.isArray(rawModel.entities) ? rawModel.entities : [];\nconst rawRelationships = Array.isArray(rawModel.relationships) ? rawModel.relationships : [];\n\n// Guardrail: Ensure AI Agent never emits raw SQL statements inside identifiers\nconst serializedModel = JSON.stringify(rawModel);\nif (/\\b(CREATE\\s+TABLE|DROP\\s+TABLE|ALTER\\s+TABLE|DELETE\\s+FROM|TRUNCATE)\\b/i.test(serializedModel)) {\n  return buildError(\n    'AGENT_SQL_POLICY_VIOLATION',\n    'AI Agent attempted to emit raw SQL statements instead of normalized ER model JSON.',\n  );\n}\n\nconst normalizeIdent = (v) => {\n  const raw = String(v ?? '').trim();\n  if (!raw) return '';\n  if (/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/.test(raw)) return raw;\n  const cleaned = raw.replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 63);\n  if (!cleaned) return '';\n  return /^[a-zA-Z_]/.test(cleaned) ? cleaned : `e_${cleaned}`.slice(0, 63);\n};\n\nconst entities = rawEntities\n  .filter((e) => e && typeof e === 'object' && normalizeIdent(e.name))\n  .map((e) => {\n    const name = normalizeIdent(e.name);\n    const entityPkHint = normalizeIdent(e.primary_key);\n    const rawAttrs = Array.isArray(e.attributes) ? e.attributes : [];\n\n    const attributes = rawAttrs\n      .map((a) => {\n        if (typeof a === 'string') {\n          const attrName = normalizeIdent(a);\n          if (!attrName) return null;\n          const isPk = Boolean(entityPkHint && attrName.toLowerCase() === entityPkHint.toLowerCase());\n          return {\n            name: attrName,\n            type: isPk ? 'INTEGER' : 'VARCHAR(255)',\n            primary_key: isPk,\n            nullable: !isPk,\n            unique: false,\n          };\n        }\n        if (a && typeof a === 'object') {\n          const attrName = normalizeIdent(a.name);\n          if (!attrName) return null;\n          const isPk = Boolean(\n            a.primary_key ?? (entityPkHint && attrName.toLowerCase() === entityPkHint.toLowerCase()),\n          );\n          const rawType = a.type ?? a.data_type;\n          const resolvedType = (rawType !== undefined && rawType !== null && String(rawType).trim() !== '')\n            ? String(rawType).trim()\n            : (isPk ? 'INTEGER' : 'VARCHAR(255)');\n          return {\n            name: attrName,\n            type: resolvedType,\n            primary_key: isPk,\n            nullable: isPk ? false : (typeof a.nullable === 'boolean' ? a.nullable : true),\n            unique: Boolean(a.unique) && !isPk,\n          };\n        }\n        return null;\n      })\n      .filter(Boolean);\n\n    return { name, attributes };\n  });\n\nconst entityLookup = new Map(entities.map((e) => [e.name.toLowerCase(), e.name]));\n\nconst relationships = rawRelationships\n  .filter((r) => r && typeof r === 'object')\n  .map((r) => {\n    const rawA = normalizeIdent(r.entity_a ?? r.from);\n    const rawB = normalizeIdent(r.entity_b ?? r.to);\n    const entityA = entityLookup.get(rawA.toLowerCase()) || rawA;\n    const entityB = entityLookup.get(rawB.toLowerCase()) || rawB;\n    const relName = normalizeIdent(r.name) || (entityA && entityB ? `${entityA}_${entityB}` : 'rel');\n    const out = {\n      name: relName,\n      entity_a: entityA,\n      entity_b: entityB,\n      cardinality: String(r.cardinality ?? '').trim().toUpperCase().replace(/\\s+/g, ''),\n    };\n    if (r.junction_table_name) out.junction_table_name = normalizeIdent(r.junction_table_name);\n    if (r.fk_side === 'entity_a' || r.fk_side === 'entity_b') out.fk_side = r.fk_side;\n    if (r.on_delete) out.on_delete = String(r.on_delete).trim().toUpperCase();\n    if (Array.isArray(r.attributes) && r.attributes.length > 0) {\n      out.attributes = r.attributes\n        .filter((a) => a && typeof a === 'object' && normalizeIdent(a.name))\n        .map((a) => ({\n          name: normalizeIdent(a.name),\n          type: String(a.type ?? a.data_type ?? 'VARCHAR(255)').trim(),\n          primary_key: Boolean(a.primary_key),\n          nullable: typeof a.nullable === 'boolean' ? a.nullable : true,\n          unique: Boolean(a.unique),\n        }));\n    }\n    return out;\n  });\n\nlet decision = parsed.decision === 'needs_clarification' ? 'needs_clarification' : 'ready_for_preview';\nconst questions = Array.isArray(parsed.questions) ? [...parsed.questions] : [];\nconst warnings = Array.isArray(parsed.warnings) ? parsed.warnings.map((w) => String(w)) : [];\n\nif (entities.length === 0) {\n  return buildError(\n    'NO_ENTITIES_FOUND',\n    'No valid entities were extracted from the ER diagram. Please upload a clearer diagram.',\n  );\n}\n\nconst shouldGuard = decision === 'ready_for_preview';\n\nfor (const ent of entities) {\n  const hasPk = ent.attributes.some((a) => a.primary_key === true);\n  if (!hasPk && shouldGuard) {\n    decision = 'needs_clarification';\n    questions.push({\n      id: `pk_${ent.name}`,\n      question: `Entity \"${ent.name}\" has no clearly underlined primary key. Enter the primary key column name (e.g., ${ent.name.toLowerCase()}_id).`,\n      type: 'text',\n    });\n  }\n}\n\nconst validCards = new Set(['1:1', '1:N', 'N:1', 'M:N']);\nfor (let idx = 0; idx < relationships.length; idx += 1) {\n  const rel = relationships[idx];\n  if (!entityLookup.has(rel.entity_a.toLowerCase()) || !entityLookup.has(rel.entity_b.toLowerCase())) {\n    if (shouldGuard) {\n      decision = 'needs_clarification';\n      questions.push({\n        id: `rel_endpoints_${idx}`,\n        question: `Relationship \"${rel.name}\" references unknown entities (\"${rel.entity_a}\" -> \"${rel.entity_b}\"). Specify the exact connected entity pair.`,\n        type: 'text',\n      });\n    }\n  }\n  if (!validCards.has(rel.cardinality) && shouldGuard) {\n    decision = 'needs_clarification';\n    questions.push({\n      id: `rel_card_${idx}_${rel.entity_a}_${rel.entity_b}`,\n      question: `What is the intended cardinality for relationship \"${rel.name}\" between ${rel.entity_a} and ${rel.entity_b}?`,\n      type: 'choice',\n      options: ['1:N', 'M:N', '1:1'],\n    });\n  }\n}\n\nif (decision === 'needs_clarification' && state.clarification_round >= state.max_clarification_rounds) {\n  return buildError(\n    'MAX_CLARIFICATION_ROUNDS_EXCEEDED',\n    `Reached the maximum of ${state.max_clarification_rounds} clarification rounds with unresolved ambiguities remaining.`,\n  );\n}\n\nconst PG_RESERVED = new Set(['order', 'user', 'group', 'table', 'select', 'default', 'check', 'constraint', 'index']);\nfor (const ent of entities) {\n  if (PG_RESERVED.has(ent.name.toLowerCase())) {\n    const warn = `Entity \"${ent.name}\" is a PostgreSQL reserved keyword and will be double-quoted by the compiler.`;\n    if (!warnings.includes(warn)) warnings.push(warn);\n  }\n}\nif (state.mode === 'update') {\n  const updateWarn =\n    'Update mode note: the backend currently compiles CREATE SCHEMA / CREATE TABLE DDL rather than automated ALTER TABLE diffs; existing conflicting table names will fail safely.';\n  if (!warnings.includes(updateWarn)) warnings.push(updateWarn);\n}\n\nstate.er_model = { entities, relationships };\nstate.er_summary = {\n  entities: entities.map((e) => {\n    const pkCols = e.attributes.filter((a) => a.primary_key).map((a) => a.name);\n    return {\n      name: e.name,\n      primary_key: pkCols.join(', ') || 'id',\n      attributes: e.attributes.map((a) => a.name),\n    };\n  }),\n  relationships: relationships.map((r) => ({\n    from: r.entity_a,\n    to: r.entity_b,\n    cardinality: r.cardinality || 'unknown',\n  })),\n};\nstate.warnings = warnings;\nstate.pending_questions = questions.slice(0, 6).map((q, i) => ({\n  id: String(q.id || `q_${state.clarification_round + 1}_${i + 1}`),\n  question: String(q.question || 'Please clarify this ER diagram element.'),\n  type: q.type === 'choice' && Array.isArray(q.options) && q.options.length > 0 ? 'choice' : 'text',\n  ...(q.type === 'choice' && Array.isArray(q.options) && q.options.length > 0\n    ? { options: q.options.map((o) => String(o)) }\n    : {}),\n}));\n\nstate.logs.push({\n  step: 'ER Graph Validation',\n  tool: `${provider}_agent`,\n  message:\n    decision === 'needs_clarification'\n      ? `Detected ${state.pending_questions.length} ambiguity item(s) requiring human clarification (round ${state.clarification_round + 1}/${state.max_clarification_rounds}).`\n      : `Validated ${entities.length} entities and ${relationships.length} relationships. Ready for backend SQL preview.`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      decision,\n      state,\n    },\n  },\n];"
       },
       "id": "464d1066-8892-59e8-b229-65c1dd7cc9fd",
       "name": "Validate Agent Output & Enforce Guardrails",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2300,
-        180
+        3380,
+        220
       ]
     },
     {
@@ -352,8 +628,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        2540,
-        180
+        3640,
+        220
       ]
     },
     {
@@ -385,8 +661,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        2780,
-        260
+        3880,
+        280
       ]
     },
     {
@@ -399,8 +675,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3040,
-        40
+        4140,
+        60
       ]
     },
     {
@@ -432,8 +708,8 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        3280,
-        40
+        4380,
+        60
       ]
     },
     {
@@ -454,22 +730,22 @@
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
       "position": [
-        3520,
-        40
+        4620,
+        60
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Receive resume webhook clarification answers (or detect timeout) and loop back to AI Agent\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Clarification Payload').last().json;\nconst state = structuredClone(prev.state);\nconst incoming = $input.first()?.json || {};\nconst body = (incoming.body && typeof incoming.body === 'object') ? incoming.body : incoming;\n\nconst answers = body.answers && typeof body.answers === 'object' ? body.answers : null;\n\n// Detect Wait node timeout (no webhook payload arrived)\nif (!answers || Object.keys(answers).length === 0) {\n  state.logs.push({\n    step: 'Clarification Timeout / Invalid Payload',\n    tool: 'wait_node',\n    message: 'Did not receive valid clarification answers before the wait timeout expired.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        clarification_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'CLARIFICATION_WAIT_TIMEOUT',\n          job_id: state.job_id,\n          message: 'Clarification request timed out or contained no answers. Please upload your diagram again.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nif (body.job_id && String(body.job_id) !== state.job_id) {\n  state.logs.push({\n    step: 'Job ID Mismatch',\n    tool: 'wait_node',\n    message: `Received job_id \"${body.job_id}\" but expected \"${state.job_id}\".`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        clarification_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'JOB_ID_MISMATCH',\n          job_id: state.job_id,\n          message: 'Clarification job_id does not match the active workflow execution.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst cleanAnswers = {};\nfor (const [k, v] of Object.entries(answers)) {\n  cleanAnswers[String(k)] = String(v ?? '').trim();\n}\n\nstate.clarification_history.push({\n  round: state.clarification_round,\n  questions: state.pending_questions,\n  answers: cleanAnswers,\n});\nstate.pending_questions = [];\n\nstate.logs.push({\n  step: 'Clarification Applied',\n  tool: 'human_in_the_loop',\n  message: `Received user clarifications: ${Object.entries(cleanAnswers)\n    .map(([k, v]) => `${k}=${v}`)\n    .join(', ')}.`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      clarification_ok: true,\n      state,\n    },\n  },\n];"
+        "jsCode": "// Receive resume webhook clarification answers (or detect timeout) and loop back to AI Agent\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Clarification Payload').last().json;\nconst state = structuredClone(prev.state);\nconst incoming = $input.first()?.json || {};\nconst body = (incoming.body && typeof incoming.body === 'object') ? incoming.body : incoming;\n\nconst answers = body.answers && typeof body.answers === 'object' ? body.answers : null;\n\nif (!answers || Object.keys(answers).length === 0) {\n  state.logs.push({\n    step: 'Clarification Timeout / Invalid Payload',\n    tool: 'wait_node',\n    message: 'Did not receive valid clarification answers before the wait timeout expired.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        clarification_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'CLARIFICATION_WAIT_TIMEOUT',\n          job_id: state.job_id,\n          message: 'Clarification request timed out or contained no answers. Please upload your diagram again.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nif (body.job_id && String(body.job_id) !== state.job_id) {\n  state.logs.push({\n    step: 'Job ID Mismatch',\n    tool: 'wait_node',\n    message: `Received job_id \"${body.job_id}\" but expected \"${state.job_id}\".`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        clarification_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'JOB_ID_MISMATCH',\n          job_id: state.job_id,\n          message: 'Clarification job_id does not match the active workflow execution.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst cleanAnswers = {};\nfor (const [k, v] of Object.entries(answers)) {\n  cleanAnswers[String(k)] = String(v ?? '').trim();\n}\n\nstate.clarification_history.push({\n  round: state.clarification_round,\n  questions: state.pending_questions,\n  answers: cleanAnswers,\n});\nstate.pending_questions = [];\n\nstate.logs.push({\n  step: 'Clarification Applied',\n  tool: 'human_in_the_loop',\n  message: `Received user clarifications: ${Object.entries(cleanAnswers)\n    .map(([k, v]) => `${k}=${v}`)\n    .join(', ')}.`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      clarification_ok: true,\n      state,\n    },\n  },\n];"
       },
       "id": "8b9f3a7f-53d1-55fa-bc81-92de08aa2afa",
       "name": "Apply User Clarifications",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3760,
-        40
+        4860,
+        60
       ]
     },
     {
@@ -502,22 +778,22 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        4000,
-        40
+        5100,
+        60
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Build Backend SQL Preview HTTP Request payload (POST /api/schema/preview)\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Validate Agent Output & Enforce Guardrails').last().json;\nconst state = structuredClone(prev.state);\n\nstate.logs.push({\n  step: 'Backend SQL Preview Requested',\n  tool: 'fastapi_preview',\n  message: `Sending validated ER model (${state.er_model.entities.length} entities) to backend POST /api/schema/preview for schema \"${state.target_schema}\".`,\n  timestamp: nowIso(),\n});\n\nconst backendPreviewRequest = {\n  project_id: state.project_id,\n  target_schema: state.target_schema,\n  mode: state.mode,\n  ...(state.notes ? { notes: state.notes } : {}),\n  ...(state.internal_db_url ? { db_connection_url: state.internal_db_url } : {}),\n  er_model: state.er_model,\n};\n\nreturn [\n  {\n    json: {\n      state,\n      backend_preview_request: backendPreviewRequest,\n    },\n  },\n];"
+        "jsCode": "// Build exact Backend SchemaPreviewRequest (POST /api/schema/preview)\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Validate Agent Output & Enforce Guardrails').last().json;\nconst state = structuredClone(prev.state);\n\nstate.logs.push({\n  step: 'Backend SQL Preview Requested',\n  tool: 'fastapi_preview',\n  message: `Sending validated ER model (${state.er_model.entities.length} entities) to backend POST /api/schema/preview for schema \"${state.target_schema}\".`,\n  timestamp: nowIso(),\n});\n\nconst backendPreviewRequest = {\n  project_id: state.project_id,\n  target_schema: state.target_schema,\n  er_model: state.er_model,\n};\n\nreturn [\n  {\n    json: {\n      state,\n      backend_preview_request: backendPreviewRequest,\n    },\n  },\n];"
       },
       "id": "ef7dfc42-7186-56c4-ade5-105ee9e14368",
       "name": "Prepare Backend Preview",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3040,
-        320
+        4140,
+        340
       ]
     },
     {
@@ -536,37 +812,37 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        3280,
-        320
+        4380,
+        340
       ],
       "onError": "continueErrorOutput"
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Handle Backend SQL Preview transport / HTTP failure without fabricating SQL\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Backend Preview').last().json;\nconst state = structuredClone(prev.state);\nconst errItem = $input.first()?.json || {};\n\nconst detail =\n  errItem.error?.response?.data?.detail ||\n  errItem.error?.message ||\n  errItem.message ||\n  'Could not reach FastAPI backend /api/schema/preview.';\n\nstate.logs.push({\n  step: 'Backend SQL Preview Failed',\n  tool: 'fastapi_preview',\n  message: String(detail),\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      preview_ok: false,\n      error_response: {\n        status: 'error',\n        error_code: 'BACKEND_PREVIEW_FAILED',\n        job_id: state.job_id,\n        message: `Backend SQL preview failed: ${detail}`,\n        logs: state.logs,\n      },\n    },\n  },\n];"
+        "jsCode": "// Extract structured FastAPI error from HTTP Request error output without fabricating SQL\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Backend Preview').last().json;\nconst state = structuredClone(prev.state);\nconst errItem = $input.first()?.json || {};\n\nconst tryParseJson = (val) => {\n  if (!val) return null;\n  if (typeof val === 'object') return val;\n  if (typeof val === 'string') {\n    const trimmed = val.trim();\n    if (trimmed.startsWith('{')) {\n      try { return JSON.parse(trimmed); } catch { /* ignore */ }\n    }\n    const idx = trimmed.indexOf('{');\n    if (idx !== -1) {\n      try { return JSON.parse(trimmed.slice(idx)); } catch { /* ignore */ }\n    }\n  }\n  return null;\n};\n\nconst errBody =\n  tryParseJson(errItem.error?.response?.data) ||\n  tryParseJson(errItem.error?.context?.data) ||\n  tryParseJson(errItem.response?.data) ||\n  tryParseJson(errItem.error?.description) ||\n  tryParseJson(errItem.error?.message) ||\n  null;\n\nconst httpCode =\n  errItem.error?.httpCode ||\n  errItem.error?.statusCode ||\n  errItem.statusCode ||\n  null;\n\nconst rawMsg =\n  errBody?.message ||\n  errBody?.detail ||\n  errItem.error?.message ||\n  errItem.message ||\n  'Could not reach FastAPI backend /api/schema/preview.';\n\nconst isUnavailable =\n  httpCode === 502 ||\n  httpCode === 503 ||\n  httpCode === 504 ||\n  (httpCode === null && !errBody) ||\n  /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|fetch failed|network|socket|connect/i.test(String(rawMsg)) ||\n  errBody?.error_code === 'DATABASE_CONNECTION_ERROR';\n\nconst errorCode = isUnavailable\n  ? 'BACKEND_UNAVAILABLE'\n  : (errBody?.error_code || 'BACKEND_PREVIEW_FAILED');\n\nstate.logs.push({\n  step: 'Backend SQL Preview Failed',\n  tool: 'fastapi_preview',\n  message: `[${errorCode}] ${rawMsg}`,\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      preview_ok: false,\n      error_response: {\n        status: 'error',\n        error_code: errorCode,\n        ...(httpCode ? { http_status: httpCode } : {}),\n        ...(errBody?.details ? { details: errBody.details } : {}),\n        job_id: state.job_id,\n        message: isUnavailable\n          ? `Backend service is unavailable: ${rawMsg}`\n          : `SQL preview validation failed (${errorCode}): ${rawMsg}`,\n        logs: state.logs,\n      },\n    },\n  },\n];"
       },
       "id": "72414e58-6723-5376-9c85-af67b39a24a6",
       "name": "Format Backend Preview Error",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3520,
-        500
+        4620,
+        520
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Normalize Backend SQL Preview response into frontend NeedsApprovalResponse\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Backend Preview').last().json;\nconst state = structuredClone(prev.state);\nconst backendRes = $input.first()?.json || {};\n\nif (backendRes.status === 'error' || backendRes.error) {\n  const errMsg = backendRes.message || backendRes.error || 'Backend rejected the ER model during SQL preview.';\n  state.logs.push({\n    step: 'SQL Preview Rejected by Backend',\n    tool: 'fastapi_preview',\n    message: String(errMsg),\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        preview_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'SQL_PREVIEW_ERROR',\n          job_id: state.job_id,\n          message: String(errMsg),\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst sqlPreview = String(backendRes.sql_preview ?? backendRes.sql ?? '').trim();\nif (!sqlPreview) {\n  state.logs.push({\n    step: 'Empty SQL Preview',\n    tool: 'fastapi_preview',\n    message: 'Backend returned no SQL preview statements.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        preview_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'EMPTY_SQL_PREVIEW',\n          job_id: state.job_id,\n          message: 'Backend /api/schema/preview returned an empty SQL preview.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst previewId = String(backendRes.preview_id || `preview_${state.job_id}`);\nconst targetSchema = String(backendRes.target_schema || backendRes.schema_name || state.target_schema);\nconst backendWarnings = Array.isArray(backendRes.warnings) ? backendRes.warnings.map(String) : [];\nconst warnings = Array.from(new Set([...(state.warnings || []), ...backendWarnings]));\n\nstate.preview_id = previewId;\nstate.sql_preview = sqlPreview;\nstate.target_schema = targetSchema;\nstate.warnings = warnings;\nstate.repair_context = null;\n\nconst resumeUrl = (typeof $execution !== 'undefined' && $execution?.resumeUrl) ? String($execution.resumeUrl) : '';\n\nstate.logs.push({\n  step: 'SQL Preview Ready',\n  tool: 'approval_gate',\n  message: `Generated preview \"${previewId}\" for schema \"${targetSchema}\". Paused for explicit user SQL approval.`,\n  timestamp: nowIso(),\n});\n\n// Matches src/types/workflow.ts NeedsApprovalResponse (\"needs_approval\") while preserving preview_id\nconst httpResponse = {\n  status: 'needs_approval',\n  job_id: state.job_id,\n  preview_id: previewId,\n  project_id: state.project_id,\n  resume_url: resumeUrl,\n  mode: state.mode,\n  target_schema: targetSchema,\n  er_summary: backendRes.er_summary || state.er_summary,\n  sql_preview: sqlPreview,\n  warnings,\n  logs: state.logs,\n};\n\nreturn [\n  {\n    json: {\n      preview_ok: true,\n      state,\n      http_response: httpResponse,\n    },\n  },\n];"
+        "jsCode": "// Normalize Backend SchemaPreviewResponse into frontend NeedsApprovalResponse\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Prepare Backend Preview').last().json;\nconst state = structuredClone(prev.state);\nconst backendRes = $input.first()?.json || {};\n\nif (backendRes.status === 'error' || backendRes.error) {\n  const errCode = backendRes.error_code || 'SQL_PREVIEW_ERROR';\n  const errMsg = backendRes.message || backendRes.error || 'Backend rejected the ER model during SQL preview.';\n  state.logs.push({\n    step: 'SQL Preview Rejected by Backend',\n    tool: 'fastapi_preview',\n    message: `[${errCode}] ${errMsg}`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        preview_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: errCode,\n          job_id: state.job_id,\n          message: String(errMsg),\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst sqlPreview = String(backendRes.sql ?? backendRes.sql_preview ?? '').trim();\nconst previewId = String(backendRes.preview_id || '').trim();\nif (!sqlPreview || !previewId) {\n  state.logs.push({\n    step: 'Invalid SQL Preview Response',\n    tool: 'fastapi_preview',\n    message: 'Backend /api/schema/preview response missed required \"sql\" or \"preview_id\".',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        preview_ok: false,\n        error_response: {\n          status: 'error',\n          error_code: 'INVALID_PREVIEW_RESPONSE',\n          job_id: state.job_id,\n          message: 'Backend /api/schema/preview returned an incomplete SQL preview.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst targetSchema = String(backendRes.target_schema || backendRes.schema_name || state.target_schema);\nconst backendWarnings = Array.isArray(backendRes.warnings)\n  ? backendRes.warnings.map((w) => (typeof w === 'string' ? w : w?.message || JSON.stringify(w)))\n  : [];\nconst warnings = Array.from(new Set([...(state.warnings || []), ...backendWarnings]));\n\nlet erSummary = state.er_summary;\nif (Array.isArray(backendRes.tables) && backendRes.tables.length > 0) {\n  const entities = backendRes.tables.map((tbl) => {\n    const cols = Array.isArray(tbl.columns) ? tbl.columns : [];\n    const pks = cols\n      .filter((c) => typeof c === 'object' && c.primary_key)\n      .map((c) => String(c.name));\n    const attrNames = cols.map((c) => (typeof c === 'string' ? c : String(c.name || '')));\n    return {\n      name: String(tbl.name || ''),\n      primary_key: pks.join(', ') || 'id',\n      attributes: attrNames,\n    };\n  });\n  const rels = Array.isArray(backendRes.relationships)\n    ? backendRes.relationships.map((r) => ({\n        from: String(r.from_table ?? r.from ?? r.entity_a ?? ''),\n        to: String(r.to_table ?? r.to ?? r.entity_b ?? ''),\n        cardinality: String(r.cardinality || ''),\n      }))\n    : state.er_summary.relationships;\n  erSummary = { entities, relationships: rels };\n}\n\nstate.preview_id = previewId;\nstate.sql_preview = sqlPreview;\nstate.target_schema = targetSchema;\nstate.er_summary = erSummary;\nstate.warnings = warnings;\nstate.repair_context = null;\n\nconst resumeUrl = (typeof $execution !== 'undefined' && $execution?.resumeUrl) ? String($execution.resumeUrl) : '';\n\nstate.logs.push({\n  step: 'SQL Preview Ready',\n  tool: 'approval_gate',\n  message: `Generated server-side preview \"${previewId}\" for schema \"${targetSchema}\". Paused for explicit user SQL approval.`,\n  timestamp: nowIso(),\n});\n\nconst httpResponse = {\n  status: 'needs_approval',\n  job_id: state.job_id,\n  preview_id: previewId,\n  project_id: state.project_id,\n  resume_url: resumeUrl,\n  mode: state.mode,\n  target_schema: targetSchema,\n  er_summary: erSummary,\n  tables: backendRes.tables || [],\n  relationships: backendRes.relationships || [],\n  sql_preview: sqlPreview,\n  warnings,\n  logs: state.logs,\n};\n\nreturn [\n  {\n    json: {\n      preview_ok: true,\n      state,\n      http_response: httpResponse,\n    },\n  },\n];"
       },
       "id": "33eef28f-98dc-5882-8981-5ec14f998c42",
       "name": "Normalize Preview Response",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        3520,
-        320
+        4620,
+        340
       ]
     },
     {
@@ -599,8 +875,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        3760,
-        320
+        4860,
+        340
       ]
     },
     {
@@ -632,8 +908,8 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        4000,
-        320
+        5100,
+        340
       ]
     },
     {
@@ -654,22 +930,22 @@
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
       "position": [
-        4240,
-        320
+        5340,
+        340
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Enforce explicit user SQL approval and ignore any arbitrary SQL supplied by frontend\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Normalize Preview Response').last().json;\nconst state = structuredClone(prev.state);\nconst incoming = $input.first()?.json || {};\nconst body = (incoming.body && typeof incoming.body === 'object') ? incoming.body : incoming;\n\n// Handle timeout or malformed resume call\nif (typeof body.approved !== 'boolean') {\n  state.logs.push({\n    step: 'Approval Gate Timeout / Invalid Payload',\n    tool: 'wait_node',\n    message: 'Approval webhook did not receive an explicit boolean \"approved\" decision.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        approved: false,\n        error_response: {\n          status: 'error',\n          error_code: 'APPROVAL_WAIT_TIMEOUT',\n          job_id: state.job_id,\n          preview_id: state.preview_id,\n          message: 'SQL approval timed out or missed an explicit approval decision. No SQL was executed.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nif (body.job_id && String(body.job_id) !== state.job_id) {\n  state.logs.push({\n    step: 'Approval Job Mismatch',\n    tool: 'approval_gate',\n    message: `Approval payload job_id \"${body.job_id}\" did not match \"${state.job_id}\".`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        approved: false,\n        error_response: {\n          status: 'error',\n          error_code: 'JOB_ID_MISMATCH',\n          job_id: state.job_id,\n          message: 'Approval request job_id does not match this workflow execution.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nif (body.approved !== true) {\n  state.logs.push({\n    step: 'SQL Execution Rejected',\n    tool: 'approval_gate',\n    message: 'User rejected SQL execution. Aborting without modifying PostgreSQL.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        approved: false,\n        error_response: {\n          status: 'error',\n          error_code: 'SQL_EXECUTION_REJECTED',\n          job_id: state.job_id,\n          preview_id: state.preview_id,\n          message: 'SQL execution was rejected by the user. No changes were applied to PostgreSQL.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nstate.logs.push({\n  step: 'Approval Recorded',\n  tool: 'approval_gate',\n  message: `User approved preview \"${state.preview_id}\". Calling backend POST /api/schema/execute-and-verify.`,\n  timestamp: nowIso(),\n});\n\n// Strictly send preview_id + approved: true (never forward arbitrary frontend SQL)\nconst backendExecuteRequest = {\n  project_id: state.project_id,\n  preview_id: state.preview_id,\n  approved: true,\n};\n\nreturn [\n  {\n    json: {\n      approved: true,\n      state,\n      backend_execute_request: backendExecuteRequest,\n    },\n  },\n];"
+        "jsCode": "// Enforce explicit user SQL approval and never forward arbitrary SQL supplied by frontend\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Normalize Preview Response').last().json;\nconst state = structuredClone(prev.state);\nconst incoming = $input.first()?.json || {};\nconst body = (incoming.body && typeof incoming.body === 'object') ? incoming.body : incoming;\n\nif (typeof body.approved !== 'boolean') {\n  state.logs.push({\n    step: 'Approval Gate Timeout / Invalid Payload',\n    tool: 'wait_node',\n    message: 'Approval webhook did not receive an explicit boolean \"approved\" decision.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        approved: false,\n        error_response: {\n          status: 'error',\n          error_code: 'APPROVAL_WAIT_TIMEOUT',\n          job_id: state.job_id,\n          preview_id: state.preview_id,\n          message: 'SQL approval timed out or missed an explicit approval decision. No SQL was executed.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nif (body.job_id && String(body.job_id) !== state.job_id) {\n  state.logs.push({\n    step: 'Approval Job Mismatch',\n    tool: 'approval_gate',\n    message: `Approval payload job_id \"${body.job_id}\" did not match \"${state.job_id}\".`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        approved: false,\n        error_response: {\n          status: 'error',\n          error_code: 'JOB_ID_MISMATCH',\n          job_id: state.job_id,\n          message: 'Approval request job_id does not match this workflow execution.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nif (body.approved !== true) {\n  state.logs.push({\n    step: 'SQL Execution Rejected',\n    tool: 'approval_gate',\n    message: 'User rejected SQL execution. Aborting without calling backend execute-and-verify.',\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        approved: false,\n        error_response: {\n          status: 'error',\n          error_code: 'SQL_EXECUTION_REJECTED',\n          job_id: state.job_id,\n          preview_id: state.preview_id,\n          message: 'SQL execution was rejected by the user. No changes were applied to PostgreSQL.',\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nstate.logs.push({\n  step: 'Approval Recorded',\n  tool: 'approval_gate',\n  message: `User approved preview \"${state.preview_id}\". Calling backend POST /api/schema/execute-and-verify.`,\n  timestamp: nowIso(),\n});\n\nconst backendExecuteRequest = {\n  project_id: state.project_id,\n  preview_id: state.preview_id,\n  approved: true,\n};\n\nreturn [\n  {\n    json: {\n      approved: true,\n      state,\n      backend_execute_request: backendExecuteRequest,\n    },\n  },\n];"
       },
       "id": "0d99795d-071b-5d48-9ce3-b737bb86b9a5",
       "name": "Evaluate Approval Response",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        4480,
-        320
+        5580,
+        340
       ]
     },
     {
@@ -702,8 +978,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        4720,
-        320
+        5820,
+        340
       ]
     },
     {
@@ -722,37 +998,37 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        4960,
-        320
+        6060,
+        340
       ],
       "onError": "continueErrorOutput"
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Handle transport or HTTP-level failure from POST /api/schema/execute-and-verify\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Evaluate Approval Response').last().json;\nconst state = structuredClone(prev.state);\nconst errItem = $input.first()?.json || {};\n\nconst statusCode = errItem.error?.httpCode || errItem.error?.statusCode || errItem.statusCode || null;\nconst responseData = errItem.error?.response?.data || errItem.response?.data || null;\n\n// If backend returned structured SQL/verification failure JSON (e.g., HTTP 400/422), allow bounded self-repair\nif (\n  responseData &&\n  typeof responseData === 'object' &&\n  (responseData.verification || responseData.failed_checks || responseData.sql_error || responseData.errors)\n) {\n  const errMsg = String(\n    responseData.message ||\n      responseData.sql_error ||\n      responseData.detail ||\n      'PostgreSQL execution or verification failed.',\n  );\n  const failedChecks = Array.isArray(responseData.failed_checks) ? responseData.failed_checks : [];\n\n  if (state.repair_attempt < state.max_repair_attempts) {\n    state.repair_attempt += 1;\n    state.repair_history.push({\n      attempt: state.repair_attempt,\n      error: errMsg,\n      action_taken: 'Sent failure diagnostics to AI Agent to adjust ER model and re-generate SQL preview.',\n      resolved: false,\n    });\n    state.repair_context = {\n      attempt: state.repair_attempt,\n      max_attempts: state.max_repair_attempts,\n      backend_error: errMsg,\n      failed_checks: failedChecks,\n      verification: responseData.verification || null,\n      previous_sql_preview: state.sql_preview,\n    };\n    state.logs.push({\n      step: `Execution Failure \u2014 Self-Repair ${state.repair_attempt}/${state.max_repair_attempts}`,\n      tool: 'sql_repair_agent',\n      message: `${errMsg}. Routing back to AI Agent for ER correction and fresh approval.`,\n      timestamp: nowIso(),\n    });\n    return [{ json: { outcome: 'repair', state } }];\n  }\n\n  state.repair_history.push({\n    attempt: state.repair_attempt + 1,\n    error: errMsg,\n    action_taken: 'Maximum self-repair attempts (2) reached.',\n    resolved: false,\n  });\n  state.logs.push({\n    step: 'Repair Limit Exceeded',\n    tool: 'sql_repair_agent',\n    message: `Halted after ${state.max_repair_attempts} failed repair attempts: ${errMsg}`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        outcome: 'error',\n        error_response: {\n          status: 'error',\n          error_code: 'VERIFICATION_REPAIR_LIMIT_EXCEEDED',\n          job_id: state.job_id,\n          message: `Execution/verification failed after ${state.max_repair_attempts} repair attempts: ${errMsg}`,\n          verification: responseData.verification || null,\n          repair_attempts: state.repair_history,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\n// Otherwise treat as backend unavailable / network timeout\nconst detail =\n  errItem.error?.message ||\n  errItem.message ||\n  `Backend /api/schema/execute-and-verify failed${statusCode ? ` (HTTP ${statusCode})` : ''}.`;\n\nstate.logs.push({\n  step: 'Backend Execution Unavailable',\n  tool: 'postgres_executor',\n  message: String(detail),\n  timestamp: nowIso(),\n});\n\nreturn [\n  {\n    json: {\n      outcome: 'error',\n      error_response: {\n        status: 'error',\n        error_code: 'BACKEND_UNAVAILABLE',\n        job_id: state.job_id,\n        message: `Could not complete PostgreSQL execution: ${detail}`,\n        logs: state.logs,\n      },\n    },\n  },\n];"
+        "jsCode": "// Handle HTTP/transport failures from POST /api/schema/execute-and-verify accurately\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Evaluate Approval Response').last().json;\nconst state = structuredClone(prev.state);\nconst errItem = $input.first()?.json || {};\n\nconst tryParseJson = (val) => {\n  if (!val) return null;\n  if (typeof val === 'object') return val;\n  if (typeof val === 'string') {\n    const trimmed = val.trim();\n    if (trimmed.startsWith('{')) {\n      try { return JSON.parse(trimmed); } catch { /* ignore */ }\n    }\n    const idx = trimmed.indexOf('{');\n    if (idx !== -1) {\n      try { return JSON.parse(trimmed.slice(idx)); } catch { /* ignore */ }\n    }\n  }\n  return null;\n};\n\nconst errBody =\n  tryParseJson(errItem.error?.response?.data) ||\n  tryParseJson(errItem.error?.context?.data) ||\n  tryParseJson(errItem.response?.data) ||\n  tryParseJson(errItem.error?.description) ||\n  tryParseJson(errItem.error?.message) ||\n  null;\n\nconst statusCode =\n  errItem.error?.httpCode ||\n  errItem.error?.statusCode ||\n  errItem.statusCode ||\n  null;\n\nconst backendCode = errBody?.error_code || null;\nconst errMsg = String(\n  errBody?.message ||\n    errBody?.detail ||\n    errItem.error?.message ||\n    errItem.message ||\n    `Backend /api/schema/execute-and-verify failed${statusCode ? ` (HTTP ${statusCode})` : ''}.`,\n);\n\nconst NON_REPAIRABLE_CODES = new Set([\n  'DATABASE_CONNECTION_ERROR',\n  'EXECUTION_NOT_APPROVED',\n  'DATABASE_PERMISSION_ERROR',\n  'PREVIEW_NOT_FOUND',\n  'PREVIEW_EXPIRED',\n  'PROJECT_MISMATCH',\n  'DUPLICATE_SCHEMA_OR_TABLE',\n  'INTERNAL_SERVER_ERROR',\n]);\n\nconst isTransportOutage =\n  statusCode === 502 ||\n  statusCode === 503 ||\n  statusCode === 504 ||\n  (statusCode === null && !errBody) ||\n  /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|fetch failed|network|socket|connect/i.test(errMsg) ||\n  backendCode === 'DATABASE_CONNECTION_ERROR';\n\nif (isTransportOutage || (backendCode && NON_REPAIRABLE_CODES.has(backendCode))) {\n  const finalCode = isTransportOutage ? 'BACKEND_UNAVAILABLE' : backendCode;\n  state.logs.push({\n    step: 'Backend Execution Halted',\n    tool: 'postgres_executor',\n    message: `[${finalCode}] ${errMsg}`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        outcome: 'error',\n        error_response: {\n          status: 'error',\n          error_code: finalCode,\n          ...(statusCode ? { http_status: statusCode } : {}),\n          ...(errBody?.details ? { details: errBody.details } : {}),\n          job_id: state.job_id,\n          preview_id: state.preview_id,\n          message: errMsg,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst repairable =\n  backendCode === 'SQL_EXECUTION_ERROR' ||\n  backendCode === 'SAMPLE_DATA_INSERTION_ERROR' ||\n  Boolean(errBody?.verification || errBody?.failed_checks);\n\nif (repairable && state.repair_attempt < state.max_repair_attempts) {\n  state.repair_attempt += 1;\n  state.repair_history.push({\n    attempt: state.repair_attempt,\n    error: errMsg,\n    action_taken: 'Sent execution failure diagnostics to AI Agent for ER correction and fresh SQL preview.',\n    resolved: false,\n  });\n  state.repair_context = {\n    attempt: state.repair_attempt,\n    max_attempts: state.max_repair_attempts,\n    backend_error: errMsg,\n    error_code: backendCode,\n    details: errBody?.details || null,\n    failed_checks: Array.isArray(errBody?.failed_checks) ? errBody.failed_checks : [],\n    verification: errBody?.verification || null,\n    previous_sql_preview: state.sql_preview,\n  };\n  state.logs.push({\n    step: `Execution Failure \u2014 Self-Repair ${state.repair_attempt}/${state.max_repair_attempts}`,\n    tool: 'sql_repair_agent',\n    message: `${errMsg}. Routing back to AI Agent for ER correction and fresh approval.`,\n    timestamp: nowIso(),\n  });\n  return [{ json: { outcome: 'repair', state } }];\n}\n\nif (repairable && state.repair_attempt >= state.max_repair_attempts) {\n  state.repair_history.push({\n    attempt: state.repair_attempt + 1,\n    error: errMsg,\n    action_taken: `Maximum self-repair attempts (${state.max_repair_attempts}) reached.`,\n    resolved: false,\n  });\n  state.logs.push({\n    step: 'Repair Limit Exceeded',\n    tool: 'sql_repair_agent',\n    message: `Halted after ${state.max_repair_attempts} failed repair attempts: ${errMsg}`,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        outcome: 'error',\n        error_response: {\n          status: 'error',\n          error_code: 'VERIFICATION_REPAIR_LIMIT_EXCEEDED',\n          job_id: state.job_id,\n          preview_id: state.preview_id,\n          repair_attempts: state.repair_history,\n          message: `Execution/verification failed after ${state.max_repair_attempts} repair attempts: ${errMsg}`,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nstate.logs.push({\n  step: 'Backend Execution Error',\n  tool: 'postgres_executor',\n  message: errMsg,\n  timestamp: nowIso(),\n});\nreturn [\n  {\n    json: {\n      outcome: 'error',\n      error_response: {\n        status: 'error',\n        error_code: backendCode || 'BACKEND_EXECUTION_FAILED',\n        ...(statusCode ? { http_status: statusCode } : {}),\n        job_id: state.job_id,\n        preview_id: state.preview_id,\n        message: errMsg,\n        logs: state.logs,\n      },\n    },\n  },\n];"
       },
       "id": "b585d6aa-9ef7-5f6c-bc33-30e528544531",
       "name": "Handle Execution Error",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        5220,
-        500
+        6320,
+        520
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Inspect backend execution & verification response; trigger bounded self-repair or format final response\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Evaluate Approval Response').last().json;\nconst state = structuredClone(prev.state);\nconst res = $input.first()?.json || {};\n\nconst verificationRaw = res.verification || res.verification_results || {};\nconst verification = {\n  valid_inserts: verificationRaw.valid_inserts !== undefined ? Boolean(verificationRaw.valid_inserts) : true,\n  duplicate_pk_blocked: verificationRaw.duplicate_pk_blocked !== undefined ? Boolean(verificationRaw.duplicate_pk_blocked) : true,\n  bad_fk_blocked: verificationRaw.bad_fk_blocked !== undefined ? Boolean(verificationRaw.bad_fk_blocked) : true,\n  null_pk_blocked: verificationRaw.null_pk_blocked !== undefined ? Boolean(verificationRaw.null_pk_blocked) : true,\n};\n\nconst failedChecks = Object.entries(verification)\n  .filter(([, passed]) => passed === false)\n  .map(([name]) => name);\n\nif (Array.isArray(res.failed_checks)) {\n  for (const fc of res.failed_checks) {\n    if (!failedChecks.includes(String(fc))) failedChecks.push(String(fc));\n  }\n}\n\nconst backendErrors = Array.isArray(res.errors)\n  ? res.errors.map(String)\n  : res.error\n  ? [String(res.error)]\n  : [];\n\nconst executionFailed =\n  res.status === 'error' ||\n  res.status === 'failed' ||\n  res.verification_passed === false ||\n  failedChecks.length > 0 ||\n  backendErrors.length > 0;\n\nif (executionFailed) {\n  const errSummary =\n    res.message ||\n    backendErrors.join('; ') ||\n    (failedChecks.length > 0\n      ? `Verification checks failed: ${failedChecks.join(', ')}`\n      : 'PostgreSQL verification failed.');\n\n  if (state.repair_attempt < state.max_repair_attempts) {\n    state.repair_attempt += 1;\n    state.repair_history.push({\n      attempt: state.repair_attempt,\n      error: errSummary,\n      action_taken: 'Sent failed verification diagnostics to AI Agent for ER model correction and fresh SQL preview.',\n      resolved: false,\n    });\n    state.repair_context = {\n      attempt: state.repair_attempt,\n      max_attempts: state.max_repair_attempts,\n      backend_error: errSummary,\n      failed_checks: failedChecks,\n      verification,\n      previous_sql_preview: state.sql_preview,\n    };\n    state.logs.push({\n      step: `Verification Failed \u2014 Self-Repair ${state.repair_attempt}/${state.max_repair_attempts}`,\n      tool: 'constraint_verifier',\n      message: `${errSummary}. Routing to AI Agent for ER repair and mandatory re-approval.`,\n      timestamp: nowIso(),\n    });\n    return [{ json: { outcome: 'repair', state } }];\n  }\n\n  state.repair_history.push({\n    attempt: state.repair_attempt + 1,\n    error: errSummary,\n    action_taken: `Exhausted maximum of ${state.max_repair_attempts} repair attempts.`,\n    resolved: false,\n  });\n  state.logs.push({\n    step: 'Verification Repair Limit Exceeded',\n    tool: 'constraint_verifier',\n    message: errSummary,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        outcome: 'error',\n        error_response: {\n          status: 'error',\n          error_code: 'VERIFICATION_REPAIR_LIMIT_EXCEEDED',\n          job_id: state.job_id,\n          project_id: state.project_id,\n          schema_name: state.target_schema,\n          verification,\n          repair_attempts: state.repair_history,\n          errors: backendErrors.length > 0 ? backendErrors : [errSummary],\n          message: `Verification failed after ${state.max_repair_attempts} repair attempts: ${errSummary}`,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\n// Verification passed \u2014 mark any prior repair cycles as resolved\nconst resolvedRepairs = state.repair_history.map((r) => ({ ...r, resolved: true }));\nif (Array.isArray(res.repair_attempts) && res.repair_attempts.length > 0 && resolvedRepairs.length === 0) {\n  resolvedRepairs.push(...res.repair_attempts);\n}\n\nconst schemaName = String(res.schema_name || res.target_schema || state.target_schema);\nconst sqlFinal = String(res.sql_final || res.sql || state.sql_preview || '');\nconst rawTables = Array.isArray(res.tables) ? res.tables : [];\n\nconst tables = rawTables.map((t) => {\n  const columns = Array.isArray(t.columns)\n    ? t.columns.map((c) => (typeof c === 'string' ? c : String(c.name || '')))\n    : [];\n  return {\n    name: String(t.name || ''),\n    columns,\n    sample_rows: Array.isArray(t.sample_rows) ? t.sample_rows : [],\n    ...(t.data_types || t.column_types ? { data_types: t.data_types || t.column_types } : {}),\n    ...(t.primary_keys ? { primary_keys: t.primary_keys } : {}),\n    ...(t.foreign_keys ? { foreign_keys: t.foreign_keys } : {}),\n  };\n});\n\nstate.logs.push({\n  step: 'Execution & Verification Passed',\n  tool: 'constraint_verifier',\n  message: `Schema \"${schemaName}\" live in PostgreSQL (${tables.length} tables, 4/4 verification checks passed).`,\n  timestamp: nowIso(),\n});\n\n// Combines exact frontend CompletedResponse contract + full backend/prompt metadata\nconst httpResponse = {\n  status: 'completed',\n  job_id: state.job_id,\n  project_id: state.project_id,\n  target_schema: schemaName,\n  schema_name: schemaName,\n  sql_final: sqlFinal,\n  verification,\n  repair_attempts: resolvedRepairs,\n  tables,\n  relationships: res.relationships || state.er_summary.relationships,\n  er_summary: state.er_summary,\n  errors: [],\n  logs: state.logs,\n};\n\nreturn [\n  {\n    json: {\n      outcome: 'completed',\n      http_response: httpResponse,\n    },\n  },\n];"
+        "jsCode": "// Inspect real Backend ExecutionResultResponse & VerificationResult; bound self-repair or format final frontend JSON\nconst nowIso = () => new Date().toISOString();\nconst prev = $('Evaluate Approval Response').last().json;\nconst state = structuredClone(prev.state);\nconst res = $input.first()?.json || {};\n\nconst vRaw = res.verification || res.verification_results || {};\nconst checks = Array.isArray(vRaw.checks) ? vRaw.checks : [];\n\nconst failedChecks = [];\nfor (const c of checks) {\n  if (c && (c.status === 'failed' || c.passed === false)) {\n    failedChecks.push(String(c.name || 'unknown_check'));\n  }\n}\n\nconst boolChecks = {\n  table_creation: vRaw.table_creation,\n  valid_inserts: vRaw.valid_inserts,\n  duplicate_primary_key_blocked: vRaw.duplicate_primary_key_blocked ?? vRaw.duplicate_pk_blocked,\n  invalid_foreign_key_blocked: vRaw.invalid_foreign_key_blocked ?? vRaw.bad_fk_blocked,\n  null_primary_key_blocked: vRaw.null_primary_key_blocked ?? vRaw.null_pk_blocked,\n  not_null_enforcement: vRaw.not_null_enforcement,\n  junction_table_constraints: vRaw.junction_table_constraints,\n  relationship_correctness: vRaw.relationship_correctness,\n};\n\nfor (const [k, val] of Object.entries(boolChecks)) {\n  if (val === false && !failedChecks.includes(k)) {\n    failedChecks.push(k);\n  }\n}\n\nif (Array.isArray(res.failed_checks)) {\n  for (const fc of res.failed_checks) {\n    if (!failedChecks.includes(String(fc))) failedChecks.push(String(fc));\n  }\n}\n\nconst backendErrors = Array.isArray(res.errors)\n  ? res.errors.map(String)\n  : res.error\n  ? [String(res.error)]\n  : [];\n\nconst overallPassed =\n  res.status !== 'error' &&\n  res.status !== 'failed' &&\n  vRaw.overall_status !== 'failed' &&\n  res.verification_passed !== false &&\n  failedChecks.length === 0 &&\n  backendErrors.length === 0;\n\nconst verification = {\n  valid_inserts: vRaw.valid_inserts !== undefined ? Boolean(vRaw.valid_inserts) : overallPassed,\n  duplicate_pk_blocked:\n    boolChecks.duplicate_primary_key_blocked !== undefined\n      ? Boolean(boolChecks.duplicate_primary_key_blocked)\n      : overallPassed,\n  bad_fk_blocked:\n    boolChecks.invalid_foreign_key_blocked === null\n      ? overallPassed\n      : boolChecks.invalid_foreign_key_blocked !== undefined\n      ? Boolean(boolChecks.invalid_foreign_key_blocked)\n      : overallPassed,\n  null_pk_blocked:\n    boolChecks.null_primary_key_blocked !== undefined\n      ? Boolean(boolChecks.null_primary_key_blocked)\n      : overallPassed,\n  ...(vRaw.table_creation !== undefined ? { table_creation: Boolean(vRaw.table_creation) } : {}),\n  ...(boolChecks.duplicate_primary_key_blocked !== undefined\n    ? { duplicate_primary_key_blocked: Boolean(boolChecks.duplicate_primary_key_blocked) }\n    : {}),\n  ...(boolChecks.invalid_foreign_key_blocked !== undefined\n    ? { invalid_foreign_key_blocked: boolChecks.invalid_foreign_key_blocked }\n    : {}),\n  ...(boolChecks.null_primary_key_blocked !== undefined\n    ? { null_primary_key_blocked: Boolean(boolChecks.null_primary_key_blocked) }\n    : {}),\n  ...(vRaw.not_null_enforcement !== undefined ? { not_null_enforcement: Boolean(vRaw.not_null_enforcement) } : {}),\n  ...(vRaw.junction_table_constraints !== undefined\n    ? { junction_table_constraints: vRaw.junction_table_constraints }\n    : {}),\n  ...(vRaw.relationship_correctness !== undefined\n    ? { relationship_correctness: Boolean(vRaw.relationship_correctness) }\n    : {}),\n  overall_status: vRaw.overall_status || (overallPassed ? 'passed' : 'failed'),\n  checks,\n};\n\nif (!overallPassed) {\n  const failedMessages = checks\n    .filter((c) => c && (c.status === 'failed' || c.passed === false))\n    .map((c) => `${c.name}: ${c.message}`);\n  const errSummary =\n    res.message ||\n    backendErrors.join('; ') ||\n    failedMessages.join('; ') ||\n    (failedChecks.length > 0\n      ? `Verification checks failed: ${failedChecks.join(', ')}`\n      : 'PostgreSQL verification failed.');\n\n  if (state.repair_attempt < state.max_repair_attempts) {\n    state.repair_attempt += 1;\n    state.repair_history.push({\n      attempt: state.repair_attempt,\n      error: errSummary,\n      action_taken: 'Sent failed verification diagnostics to AI Agent for ER model correction and fresh SQL preview.',\n      resolved: false,\n    });\n    state.repair_context = {\n      attempt: state.repair_attempt,\n      max_attempts: state.max_repair_attempts,\n      backend_error: errSummary,\n      failed_checks: failedChecks,\n      verification,\n      previous_sql_preview: state.sql_preview,\n    };\n    state.logs.push({\n      step: `Verification Failed \u2014 Self-Repair ${state.repair_attempt}/${state.max_repair_attempts}`,\n      tool: 'constraint_verifier',\n      message: `${errSummary}. Routing to AI Agent for ER repair and mandatory re-approval.`,\n      timestamp: nowIso(),\n    });\n    return [{ json: { outcome: 'repair', state } }];\n  }\n\n  state.repair_history.push({\n    attempt: state.repair_attempt + 1,\n    error: errSummary,\n    action_taken: `Exhausted maximum of ${state.max_repair_attempts} repair attempts.`,\n    resolved: false,\n  });\n  state.logs.push({\n    step: 'Verification Repair Limit Exceeded',\n    tool: 'constraint_verifier',\n    message: errSummary,\n    timestamp: nowIso(),\n  });\n  return [\n    {\n      json: {\n        outcome: 'error',\n        error_response: {\n          status: 'error',\n          error_code: 'VERIFICATION_REPAIR_LIMIT_EXCEEDED',\n          job_id: state.job_id,\n          project_id: state.project_id,\n          schema_name: state.target_schema,\n          verification,\n          repair_attempts: state.repair_history,\n          errors: backendErrors.length > 0 ? backendErrors : [errSummary],\n          message: `Verification failed after ${state.max_repair_attempts} repair attempts: ${errSummary}`,\n          logs: state.logs,\n        },\n      },\n    },\n  ];\n}\n\nconst resolvedRepairs = state.repair_history.map((r) => ({ ...r, resolved: true }));\nconst schemaName = String(res.schema_name || res.target_schema || state.target_schema);\nconst sqlFinal = String(res.sql_final || res.sql || state.sql_preview || '');\nconst rawTables = Array.isArray(res.tables) ? res.tables : [];\n\nconst tables = rawTables.map((t) => {\n  const rawCols = Array.isArray(t.columns) ? t.columns : [];\n  const columnNames = rawCols.map((c) => (typeof c === 'string' ? c : String(c.name || '')));\n  const columnDetails = rawCols.filter((c) => c && typeof c === 'object');\n  const dataTypes = {};\n  const primaryKeys = [];\n  const foreignKeys = [];\n\n  for (const col of columnDetails) {\n    if (col.name) {\n      if (col.type) dataTypes[col.name] = col.type;\n      if (col.primary_key) primaryKeys.push(col.name);\n      if (col.foreign_key) foreignKeys.push(col.name);\n    }\n  }\n\n  return {\n    name: String(t.name || ''),\n    columns: columnNames,\n    sample_rows: Array.isArray(t.sample_rows) ? t.sample_rows : [],\n    ...(columnDetails.length > 0\n      ? {\n          column_details: columnDetails,\n          data_types: dataTypes,\n          primary_keys: primaryKeys,\n          foreign_keys: foreignKeys,\n        }\n      : {}),\n  };\n});\n\nconst passedChecksCount = checks.length > 0\n  ? checks.filter((c) => c.status === 'passed' || c.passed === true).length\n  : 4;\nconst totalActiveChecks = checks.length > 0\n  ? checks.filter((c) => c.status !== 'skipped').length\n  : 4;\n\nstate.logs.push({\n  step: 'Execution & Verification Passed',\n  tool: 'constraint_verifier',\n  message: `Schema \"${schemaName}\" live in PostgreSQL (${tables.length} tables, ${passedChecksCount}/${totalActiveChecks} verification checks passed).`,\n  timestamp: nowIso(),\n});\n\nconst httpResponse = {\n  status: 'completed',\n  job_id: state.job_id,\n  project_id: res.project_id || state.project_id,\n  preview_id: res.preview_id || state.preview_id,\n  target_schema: schemaName,\n  schema_name: schemaName,\n  sql_final: sqlFinal,\n  verification,\n  repair_attempts: resolvedRepairs,\n  tables,\n  relationships: res.relationships || state.er_summary.relationships,\n  er_summary: state.er_summary,\n  executed_at: res.executed_at || nowIso(),\n  errors: [],\n  logs: state.logs,\n};\n\nreturn [\n  {\n    json: {\n      outcome: 'completed',\n      http_response: httpResponse,\n    },\n  },\n];"
       },
       "id": "14e71c45-f184-5229-911b-d25717e5bef7",
       "name": "Evaluate Execution & Verification",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        5220,
-        320
+        6320,
+        340
       ]
     },
     {
@@ -784,8 +1060,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        5480,
-        320
+        6580,
+        340
       ]
     },
     {
@@ -817,8 +1093,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        5720,
-        440
+        6820,
+        460
       ]
     },
     {
@@ -850,8 +1126,8 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        5720,
-        220
+        6820,
+        240
       ]
     },
     {
@@ -883,8 +1159,8 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        2900,
-        820
+        3600,
+        1080
       ]
     }
   ],
@@ -916,7 +1192,7 @@
       "main": [
         [
           {
-            "node": "Select Vision Provider",
+            "node": "Is Vision Provider Ollama?",
             "type": "main",
             "index": 0
           }
@@ -924,6 +1200,82 @@
         [
           {
             "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Vision Provider Ollama?": {
+      "main": [
+        [
+          {
+            "node": "Extract Image Base64",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Select Vision Provider",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Image Base64": {
+      "main": [
+        [
+          {
+            "node": "Prepare Ollama Vision Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Ollama Vision Request": {
+      "main": [
+        [
+          {
+            "node": "Is Ollama Vision Payload Ready?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Ollama Vision Payload Ready?": {
+      "main": [
+        [
+          {
+            "node": "Vision: Ollama Analyze ER Diagram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vision: Ollama Analyze ER Diagram": {
+      "main": [
+        [
+          {
+            "node": "Normalize Vision & ER Model",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Vision Error",
             "type": "main",
             "index": 0
           }
@@ -1028,7 +1380,112 @@
       "main": [
         [
           {
+            "node": "Is Agent Provider Ollama?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Agent Provider Ollama?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Ollama Agent Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Select Cloud Agent Provider",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Ollama Agent Request": {
+      "main": [
+        [
+          {
+            "node": "Agent: Ollama ER Auditor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent: Ollama ER Auditor": {
+      "main": [
+        [
+          {
+            "node": "Validate Agent Output & Enforce Guardrails",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Agent Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select Cloud Agent Provider": {
+      "main": [
+        [
+          {
+            "node": "AI Agent: ER Auditor (OpenAI)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
             "node": "AI Agent: ER Auditor & Planner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model (Agent)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent: ER Auditor (OpenAI)",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Output Parser (OpenAI)": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "AI Agent: ER Auditor (OpenAI)",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent: ER Auditor (OpenAI)": {
+      "main": [
+        [
+          {
+            "node": "Validate Agent Output & Enforce Guardrails",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Agent Error",
             "type": "main",
             "index": 0
           }
@@ -1401,7 +1858,7 @@
     "callerPolicy": "workflowsFromSameOwner",
     "executionTimeout": 3600
   },
-  "versionId": "671c858e-a1b8-51be-819d-d59f18fac182",
+  "versionId": "0fd32f32-3fd9-5384-973a-e34e88a22cdd",
   "meta": {
     "templateCredsSetupCompleted": false,
     "instanceId": "c561d2cd-f307-53af-af2a-52582cb9e6b1"
@@ -1409,6 +1866,9 @@
   "tags": [
     {
       "name": "Sketch2Schema"
+    },
+    {
+      "name": "Ollama-Local-AI"
     },
     {
       "name": "ER-to-SQL"
