@@ -1,0 +1,70 @@
+{
+  "project_id": "project_001",
+  "target_schema": "college_db",
+  "mode": "create",
+  "notes": "",
+  "er_model": {
+    "entities": [
+      {
+        "name": "department",
+        "primary_key": "dept_id",
+        "attributes": [
+          { "name": "dept_id", "data_type": "INTEGER", "nullable": false, "unique": true },
+          { "name": "name", "data_type": "VARCHAR(120)", "nullable": false, "unique": true },
+          { "name": "office_location", "data_type": "VARCHAR(120)", "nullable": false, "unique": false }
+        ]
+      },
+      {
+        "name": "professor",
+        "primary_key": "professor_id",
+        "attributes": [
+          { "name": "professor_id", "data_type": "INTEGER", "nullable": false, "unique": true },
+          { "name": "name", "data_type": "VARCHAR(120)", "nullable": false, "unique": false },
+          { "name": "expertise", "data_type": "VARCHAR(160)", "nullable": false, "unique": false }
+        ]
+      },
+      {
+        "name": "student",
+        "primary_key": "student_id",
+        "attributes": [
+          { "name": "student_id", "data_type": "INTEGER", "nullable": false, "unique": true },
+          { "name": "name", "data_type": "VARCHAR(120)", "nullable": false, "unique": false },
+          { "name": "major", "data_type": "VARCHAR(100)", "nullable": false, "unique": false },
+          { "name": "email", "data_type": "VARCHAR(255)", "nullable": false, "unique": true }
+        ]
+      },
+      {
+        "name": "course",
+        "primary_key": "course_id",
+        "attributes": [
+          { "name": "course_id", "data_type": "INTEGER", "nullable": false, "unique": true },
+          { "name": "title", "data_type": "VARCHAR(160)", "nullable": false, "unique": false },
+          { "name": "credits", "data_type": "SMALLINT", "nullable": false, "unique": false }
+        ]
+      }
+    ],
+    "relationships": [
+      {
+        "name": "belongs_to",
+        "from": "department",
+        "to": "professor",
+        "cardinality": "1:N",
+        "optionality": "mandatory"
+      },
+      {
+        "name": "teaches",
+        "from": "professor",
+        "to": "course",
+        "cardinality": "1:N",
+        "optionality": "mandatory"
+      },
+      {
+        "name": "enrolls",
+        "from": "student",
+        "to": "course",
+        "cardinality": "M:N",
+        "optionality": "optional"
+      }
+    ]
+  }
+}
