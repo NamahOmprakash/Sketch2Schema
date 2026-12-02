@@ -1,0 +1,7 @@
+{
+  "job_id": "job_sample_001",
+  "answers": {
+    "teaches_cardinality": "1:N",
+    "enrollment_pk": "enrollment_id"
+  }
+}
