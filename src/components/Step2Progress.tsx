@@ -50,29 +50,29 @@ export function Step2Progress({
   const activeIndex = PIPELINE_STAGES.findIndex((s) => s.id === activeStage);
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6">
-      <div className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8 space-y-6">
+    <div className="mx-auto max-w-5xl space-y-6">
+      <div className="rounded-[2px] border border-white/[0.08] bg-[#0D1115] p-6 sm:p-8 space-y-6">
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">
+            <h1 className="text-2xl font-semibold tracking-tight text-[#E9EEEF]">
               {phaseLabel}
             </h1>
             {diagramName && (
-              <span className="font-mono text-xs text-slate-500 truncate max-w-xs">
+              <span className="font-mono text-xs text-[#78E3F5] truncate max-w-xs">
                 {diagramName}
               </span>
             )}
           </div>
-          <p className="text-sm text-slate-600">
+          <p className="text-sm text-[#8896A0]">
             The agent pipeline is inspecting your sketch and running deterministic validation tools.
           </p>
 
-          {/* Indeterminate subtle progress rail */}
+          {/* Indeterminate glacial cyan progress rail */}
           <div
             aria-hidden="true"
-            className="relative mt-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
+            className="relative mt-4 h-0.5 w-full overflow-hidden bg-white/[0.08]"
           >
-            <div className="animate-subtle-progress h-full w-1/3 rounded-full bg-blue-600" />
+            <div className="animate-subtle-progress h-full w-1/3 bg-[#78E3F5]" />
           </div>
         </div>
 
@@ -86,22 +86,22 @@ export function Step2Progress({
               <li
                 key={stage.id}
                 aria-current={isActive ? 'step' : undefined}
-                className={`rounded-lg border p-3.5 transition-colors ${
+                className={`rounded-[2px] border p-3.5 transition-colors ${
                   isActive
-                    ? 'border-blue-600 bg-blue-50/50'
+                    ? 'border-[#78E3F5]/60 bg-[#78E3F5]/[0.07]'
                     : isCompleted
-                    ? 'border-emerald-200 bg-emerald-50/40'
-                    : 'border-slate-200 bg-slate-50/60'
+                    ? 'border-emerald-500/30 bg-emerald-500/[0.05]'
+                    : 'border-white/[0.07] bg-[#0A0D10]'
                 }`}
               >
                 <div className="flex items-center gap-2">
                   <span
-                    className={`flex h-5 w-5 items-center justify-center rounded-full shrink-0 text-[11px] font-mono tabular-nums ${
+                    className={`flex h-5 w-5 items-center justify-center rounded-[2px] shrink-0 text-[11px] font-mono tabular-nums ${
                       isActive
-                        ? 'bg-blue-600 text-white'
+                        ? 'bg-[#78E3F5] text-[#080A0C]'
                         : isCompleted
-                        ? 'bg-emerald-600 text-white'
-                        : 'border border-slate-300 bg-white text-slate-500'
+                        ? 'bg-emerald-500/20 text-emerald-400'
+                        : 'border border-white/15 bg-[#0D1115] text-[#8896A0]'
                     }`}
                   >
                     {isActive ? (
@@ -115,16 +115,16 @@ export function Step2Progress({
                   <span
                     className={`text-xs font-semibold leading-tight ${
                       isActive
-                        ? 'text-blue-950'
+                        ? 'text-[#E9EEEF]'
                         : isCompleted
-                        ? 'text-emerald-950'
-                        : 'text-slate-500'
+                        ? 'text-emerald-300'
+                        : 'text-[#5E6E78]'
                     }`}
                   >
                     {stage.label}
                   </span>
                 </div>
-                <p className="mt-2 text-[11px] leading-relaxed text-slate-600">
+                <p className="mt-2 text-[11px] leading-relaxed text-[#8896A0]">
                   {stage.description}
                 </p>
               </li>

@@ -268,7 +268,11 @@ def _call_gemini_generate_content(
         )
 
     normalized_model = model.removeprefix("models/").strip() or "gemini-3.8-flash"
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{normalized_model}:generateContent"
+    candidate_models = [normalized_model]
+    for fallback_model in ("gemini-3-flash-preview", "gemini-3.5-flash"):
+        if fallback_model not in candidate_models:
+            candidate_models.append(fallback_model)
+
     payload = {
         "system_instruction": {"parts": [{"text": system_instruction}]},
         "contents": [{"role": "user", "parts": parts}],
@@ -283,17 +287,18 @@ def _call_gemini_generate_content(
     }
 
     last_error: str = "Unknown error"
-    for attempt in range(2):
+    for model_idx, active_model in enumerate(candidate_models):
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{active_model}:generateContent"
         try:
             with httpx.Client(timeout=settings.gemini_timeout_seconds) as client:
                 resp = client.post(endpoint, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             last_error = f"Gemini request timed out ({exc})"
-            logger.warning("Gemini timeout on attempt %d", attempt + 1)
+            logger.warning("Gemini timeout on model %s", active_model)
             continue
         except httpx.HTTPError as exc:
             last_error = f"Gemini HTTP transport failure ({type(exc).__name__})"
-            logger.warning("Gemini transport error on attempt %d: %s", attempt + 1, type(exc).__name__)
+            logger.warning("Gemini transport error on model %s: %s", active_model, type(exc).__name__)
             continue
 
         if resp.status_code in {401, 403}:
@@ -308,15 +313,17 @@ def _call_gemini_generate_content(
             )
 
         if resp.status_code == 404:
-            logger.warning("Gemini model '%s' returned HTTP 404", normalized_model)
-            raise AppError(
-                error_code="GEMINI_MODEL_NOT_FOUND",
-                message=(
-                    f"Configured Gemini model '{normalized_model}' was not found (HTTP 404). "
-                    "Verify GEMINI_VISION_MODEL and GEMINI_REASONING_MODEL."
-                ),
-                status_code=502,
-            )
+            if model_idx == 0:
+                logger.warning("Gemini model '%s' returned HTTP 404", active_model)
+                raise AppError(
+                    error_code="GEMINI_MODEL_NOT_FOUND",
+                    message=(
+                        f"Configured Gemini model '{active_model}' was not found (HTTP 404). "
+                        "Verify GEMINI_VISION_MODEL and GEMINI_REASONING_MODEL."
+                    ),
+                    status_code=502,
+                )
+            continue
 
         if resp.status_code >= 400:
             err_detail = ""
@@ -325,13 +332,14 @@ def _call_gemini_generate_content(
                 err_detail = str(err_json.get("error", {}).get("message", "")).strip()
             except Exception:
                 err_detail = ""
-            logger.warning("Gemini API returned HTTP %d", resp.status_code)
+            logger.warning("Gemini API returned HTTP %d on model %s", resp.status_code, active_model)
             last_error = (
                 f"Gemini API returned HTTP {resp.status_code}"
                 + (f": {err_detail[:200]}" if err_detail else "")
             )
             if resp.status_code == 400:
                 break
+            # On 503/429 high demand, fall through immediately to the next candidate model
             continue
 
         try:
@@ -343,8 +351,10 @@ def _call_gemini_generate_content(
                 return parsed
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             last_error = f"Invalid Gemini JSON response ({type(exc).__name__})"
-            logger.warning("Gemini returned malformed JSON on attempt %d", attempt + 1)
-            continue
+            logger.warning("Gemini returned malformed JSON on model %s", active_model)
+            if model_idx == 0:
+                # Retry once on malformed JSON before trying fallback
+                continue
 
     raise AppError(
         error_code="AI_EXTRACTION_FAILED",

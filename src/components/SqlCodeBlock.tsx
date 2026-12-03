@@ -9,13 +9,13 @@ type SqlCodeBlockProps = {
 };
 
 const TOKEN_CLASSES: Record<SqlTokenType, string> = {
-  keyword: 'text-sky-300 font-medium',
-  datatype: 'text-amber-300',
+  keyword: 'text-[#78E3F5] font-medium',
+  datatype: 'text-[#A5C8FF]',
   string: 'text-emerald-300',
-  number: 'text-violet-300',
-  comment: 'text-slate-400 italic',
-  operator: 'text-slate-400',
-  plain: 'text-slate-100',
+  number: 'text-amber-300',
+  comment: 'text-[#5E6E78] italic',
+  operator: 'text-[#8896A0]',
+  plain: 'text-[#E9EEEF]',
 };
 
 export function SqlCodeBlock({
@@ -32,7 +32,6 @@ export function SqlCodeBlock({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Fallback copy for restricted iframe contexts
       const textarea = document.createElement('textarea');
       textarea.value = sql;
       textarea.style.position = 'fixed';
@@ -47,21 +46,21 @@ export function SqlCodeBlock({
   };
 
   return (
-    <div className="overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
-      <div className="flex items-center justify-between gap-4 border-b border-slate-800 bg-slate-900/90 px-4 py-2.5">
-        <div className="flex items-center gap-2 text-xs text-slate-300 min-w-0">
+    <div className="overflow-hidden rounded-[2px] border border-white/[0.1] bg-[#0A0D10]">
+      <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] bg-[#0D1115] px-4 py-2.5">
+        <div className="flex items-center gap-2 text-xs text-[#E9EEEF] min-w-0">
           <span className="font-mono font-medium truncate">{label}</span>
-          <span aria-hidden="true" className="text-slate-600">
+          <span aria-hidden="true" className="text-white/20">
             ·
           </span>
-          <span className="font-mono text-slate-400 tabular-nums whitespace-nowrap shrink-0">
+          <span className="font-mono text-[#8896A0] tabular-nums whitespace-nowrap shrink-0">
             {lines.length} lines
           </span>
         </div>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          className="inline-flex items-center gap-1.5 rounded-[2px] border border-white/[0.14] bg-[#12181F] px-2.5 py-1 font-mono text-xs font-medium text-[#E9EEEF] hover:border-[#78E3F5]/60 hover:text-[#78E3F5] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#78E3F5]"
         >
           {copied ? (
             <>
@@ -84,7 +83,7 @@ export function SqlCodeBlock({
               <div key={lineIdx} className="table-row">
                 <span
                   aria-hidden="true"
-                  className="table-cell select-none pr-4 text-right text-slate-600 tabular-nums"
+                  className="table-cell select-none pr-4 text-right text-[#46535C] tabular-nums"
                 >
                   {lineIdx + 1}
                 </span>

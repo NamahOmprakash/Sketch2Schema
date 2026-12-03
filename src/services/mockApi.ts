@@ -1,6 +1,7 @@
 import type {
   AgentStepLog,
   CompletedResponse,
+  CreatedRoleInfo,
   ErSummary,
   ErrorResponse,
   NeedsApprovalResponse,
@@ -13,6 +14,7 @@ import type {
   WorkflowMode,
   WorkflowResponse,
 } from '../types/workflow';
+import { buildRoleProvisioningSql } from '../utils/sqlHelpers';
 
 export type ProgressCallback = (update: {
   stage: PipelineStageId;
@@ -27,6 +29,9 @@ type MockJobSession = {
   mode: WorkflowMode;
   targetSchema: string;
   notes: string;
+  createDbUser: boolean;
+  dbUsername?: string;
+  dbPassword?: string;
   logs: AgentStepLog[];
   clarificationAnswers?: Record<string, string>;
   sqlPreview?: string;
@@ -168,6 +173,11 @@ export async function mockAnalyzeDiagram(
       mode: request.mode,
       targetSchema,
       notes: request.notes ?? '',
+      createDbUser: Boolean(request.create_db_user && request.db_username?.trim()),
+      dbUsername: request.db_username?.trim()
+        ? sanitizeIdentifier(request.db_username, 'app_user')
+        : undefined,
+      dbPassword: request.db_password,
       logs: [...logs],
     });
 
@@ -222,6 +232,11 @@ export async function mockAnalyzeDiagram(
     mode: request.mode,
     targetSchema,
     notes: request.notes ?? '',
+    createDbUser: Boolean(request.create_db_user && request.db_username?.trim()),
+    dbUsername: request.db_username?.trim()
+      ? sanitizeIdentifier(request.db_username, 'app_user')
+      : undefined,
+    dbPassword: request.db_password,
     logs: [...logs],
   });
 
@@ -547,23 +562,39 @@ export async function mockResumeWorkflow(
         .join(', ')}.`,
     );
 
+    const appendRoleDdl = (baseSql: string): string => {
+      if (!session.createDbUser || !session.dbUsername) return baseSql;
+      const roleSql = buildRoleProvisioningSql(
+        session.targetSchema,
+        session.dbUsername,
+        session.dbPassword ?? '',
+        { maskPassword: true },
+      );
+      return `${baseSql}\n\n${roleSql}`;
+    };
+
     if (session.scenario === 'ecommerce') {
       const placesCard = answers.places_cardinality || '1:N';
       const containsCard = answers.contains_cardinality || 'M:N';
-      const { erSummary, sql, warnings } = buildEcommerceSql(
+      const { erSummary, sql: baseSql, warnings } = buildEcommerceSql(
         session.targetSchema,
         session.mode,
         placesCard,
         containsCard,
         false,
       );
+      const sql = appendRoleDdl(baseSql);
       session.sqlPreview = sql;
 
       await pushStep(
         'compiling',
         'Deterministic SQL Compilation',
         'er_to_sql_compiler',
-        `Compiled ${session.mode === 'update' ? 'migration DDL' : 'PostgreSQL DDL'} for ${erSummary.entities.length} entities in schema "${session.targetSchema}". Awaiting human approval gate.`,
+        `Compiled ${session.mode === 'update' ? 'migration DDL' : 'PostgreSQL DDL'} for ${erSummary.entities.length} entities in schema "${session.targetSchema}"${
+          session.createDbUser && session.dbUsername
+            ? ` with login role "${session.dbUsername}"`
+            : ''
+        }. Awaiting human approval gate.`,
       );
 
       const approvalRes: NeedsApprovalResponse = {
@@ -583,18 +614,23 @@ export async function mockResumeWorkflow(
     // College scenario
     const teachesCard = answers.teaches_cardinality || '1:N';
     const enrollmentPk = answers.enrollment_pk || 'enrollment_id';
-    const { erSummary, sql } = buildCollegeSql(
+    const { erSummary, sql: baseSql } = buildCollegeSql(
       session.targetSchema,
       teachesCard,
       enrollmentPk,
     );
+    const sql = appendRoleDdl(baseSql);
     session.sqlPreview = sql;
 
     await pushStep(
       'compiling',
       'Deterministic SQL Compilation',
       'er_to_sql_compiler',
-      `Compiled PostgreSQL DDL for ${erSummary.entities.length} entities and ${erSummary.relationships.length} relationships in schema "${session.targetSchema}". Awaiting human approval gate.`,
+      `Compiled PostgreSQL DDL for ${erSummary.entities.length} entities and ${erSummary.relationships.length} relationships in schema "${session.targetSchema}"${
+        session.createDbUser && session.dbUsername
+          ? ` with login role "${session.dbUsername}"`
+          : ''
+      }. Awaiting human approval gate.`,
     );
 
     const approvalRes: NeedsApprovalResponse = {
@@ -635,13 +671,31 @@ export async function mockResumeWorkflow(
       'Identified PostgreSQL reserved keyword collision ("order"). Renamed entity table to "orders" and updated all foreign key references.',
     );
 
-    const { sql: repairedSql } = buildEcommerceSql(
+    const { sql: baseRepairedSql } = buildEcommerceSql(
       session.targetSchema,
       session.mode,
       placesCard,
       containsCard,
       true,
     );
+    const repairedSql =
+      session.createDbUser && session.dbUsername
+        ? `${baseRepairedSql}\n\n${buildRoleProvisioningSql(
+            session.targetSchema,
+            session.dbUsername,
+            session.dbPassword ?? '',
+            { maskPassword: true },
+          )}`
+        : baseRepairedSql;
+
+    if (session.createDbUser && session.dbUsername) {
+      await pushStep(
+        'executing',
+        'Role Provisioning',
+        'postgres_role_manager',
+        `Created PostgreSQL login role "${session.dbUsername}" and granted least-privilege schema access on "${session.targetSchema}".`,
+      );
+    }
 
     await pushStep(
       'executing',
@@ -710,6 +764,16 @@ export async function mockResumeWorkflow(
       });
     }
 
+    const createdRole: CreatedRoleInfo | undefined =
+      session.createDbUser && session.dbUsername
+        ? {
+            username: session.dbUsername,
+            schema: session.targetSchema,
+            privileges: `USAGE, CREATE, DML on ${session.targetSchema}.*`,
+            connection_snippet: `postgresql://${session.dbUsername}:<password>@localhost:5432/postgres?options=-csearch_path%3D${session.targetSchema}`,
+          }
+        : undefined;
+
     const completed: CompletedResponse = {
       status: 'completed',
       job_id: jobId,
@@ -723,6 +787,7 @@ export async function mockResumeWorkflow(
       },
       repair_attempts: repairAttempts,
       tables,
+      created_role: createdRole,
       logs: [...session.logs],
     };
     return completed;
@@ -791,6 +856,25 @@ export async function mockResumeWorkflow(
     },
   ];
 
+  if (session.createDbUser && session.dbUsername) {
+    await pushStep(
+      'executing',
+      'Role Provisioning',
+      'postgres_role_manager',
+      `Created PostgreSQL login role "${session.dbUsername}" and granted least-privilege schema access on "${session.targetSchema}".`,
+    );
+  }
+
+  const createdRole: CreatedRoleInfo | undefined =
+    session.createDbUser && session.dbUsername
+      ? {
+          username: session.dbUsername,
+          schema: session.targetSchema,
+          privileges: `USAGE, CREATE, DML on ${session.targetSchema}.*`,
+          connection_snippet: `postgresql://${session.dbUsername}:<password>@localhost:5432/postgres?options=-csearch_path%3D${session.targetSchema}`,
+        }
+      : undefined;
+
   const completed: CompletedResponse = {
     status: 'completed',
     job_id: jobId,
@@ -804,6 +888,7 @@ export async function mockResumeWorkflow(
     },
     repair_attempts: [],
     tables,
+    created_role: createdRole,
     logs: [...session.logs],
   };
   return completed;

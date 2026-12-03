@@ -19,25 +19,25 @@ export function ErrorView({
     <div className="mx-auto max-w-3xl space-y-6">
       <div
         role="alert"
-        className="rounded-xl border border-red-200 bg-white p-6 sm:p-8 space-y-5"
+        className="rounded-[2px] border border-red-500/35 bg-[#0D1115] p-6 sm:p-8 space-y-5"
       >
         <div className="flex items-start gap-3.5">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-red-50 text-red-600 shrink-0">
+          <div className="flex h-10 w-10 items-center justify-center rounded-[2px] border border-red-500/35 bg-red-500/10 text-red-400 shrink-0">
             <AlertOctagon className="h-5 w-5" />
           </div>
           <div className="space-y-1.5 min-w-0">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900">
+            <h1 className="text-xl font-bold tracking-tight text-[#E9EEEF]">
               Workflow Could Not Complete
             </h1>
-            <p className="text-sm leading-relaxed text-slate-700">{message}</p>
+            <p className="text-sm leading-relaxed text-[#B6C2CA]">{message}</p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100">
+        <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-white/[0.08]">
           <button
             type="button"
             onClick={onRetry}
-            className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+            className="inline-flex items-center gap-2 rounded-[2px] bg-[#78E3F5] px-4 py-2.5 font-mono text-xs font-semibold text-[#080A0C] hover:bg-[#9BEBF8] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#78E3F5] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0D1115]"
           >
             <RefreshCw className="h-4 w-4" />
             <span>Retry Analysis</span>
@@ -45,7 +45,7 @@ export function ErrorView({
           <button
             type="button"
             onClick={onStartOver}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="inline-flex items-center gap-2 rounded-[2px] border border-white/[0.16] bg-[#12181F] px-4 py-2.5 font-mono text-xs font-medium text-[#E9EEEF] hover:border-[#78E3F5]/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#78E3F5]"
           >
             <RotateCcw className="h-4 w-4" />
             <span>Upload Different Diagram</span>

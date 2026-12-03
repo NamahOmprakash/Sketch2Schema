@@ -23,9 +23,30 @@ export const DEFAULT_AI_PROVIDER_INFO: BackendHealthAI = {
 
 let cachedHealthPromise: Promise<BackendHealth | null> | null = null;
 
-const API_BASE = ((import.meta as unknown as { env?: Record<string, string> }).env
+const RAW_API_BASE = ((import.meta as unknown as { env?: Record<string, string> }).env
   ?.VITE_API_BASE_URL ?? 'http://localhost:8000'
 ).replace(/\/+$/, '');
+
+function resolveLoopbackAlignedBase(rawBase: string): string {
+  if (typeof window === 'undefined') return rawBase;
+  try {
+    const parsed = new URL(rawBase);
+    const pageHost = window.location.hostname;
+    if (
+      (pageHost === 'localhost' || pageHost === '127.0.0.1') &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
+      parsed.hostname !== pageHost
+    ) {
+      parsed.hostname = pageHost;
+      return parsed.toString().replace(/\/+$/, '');
+    }
+  } catch {
+    // Keep raw base if relative or non-standard URL
+  }
+  return rawBase;
+}
+
+const API_BASE = resolveLoopbackAlignedBase(RAW_API_BASE);
 
 let inMemoryCsrfToken = '';
 let refreshPromise: Promise<boolean> | null = null;

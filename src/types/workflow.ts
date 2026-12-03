@@ -1,3 +1,5 @@
+import type { ERModelPayload } from './saas';
+
 export type WorkflowMode = 'create' | 'update';
 
 export type AgentStepLog = {
@@ -69,6 +71,18 @@ export type NeedsApprovalResponse = {
   sql_preview: string;
   warnings?: string[];
   logs: AgentStepLog[];
+  project_id?: string;
+  preview_id?: string;
+  sql_sha256?: string;
+  connection_id?: string | null;
+  er_model?: ERModelPayload;
+};
+
+export type CreatedRoleInfo = {
+  username: string;
+  schema: string;
+  privileges: string;
+  connection_snippet: string;
 };
 
 export type CompletedResponse = {
@@ -79,6 +93,7 @@ export type CompletedResponse = {
   verification: VerificationScorecard;
   repair_attempts: RepairAttempt[];
   tables: TablePreview[];
+  created_role?: CreatedRoleInfo;
   logs: AgentStepLog[];
 };
 
@@ -86,6 +101,8 @@ export type ErrorResponse = {
   status: 'error';
   message: string;
   logs: AgentStepLog[];
+  requiresAuth?: boolean;
+  requiresConnection?: boolean;
 };
 
 export type WorkflowResponse =
@@ -103,7 +120,11 @@ export type UploadRequest = {
   mode: WorkflowMode;
   target_schema?: string;
   notes?: string;
+  connection_id?: string;
   db_connection_url?: string;
+  create_db_user?: boolean;
+  db_username?: string;
+  db_password?: string;
 };
 
 export type PipelineStageId =

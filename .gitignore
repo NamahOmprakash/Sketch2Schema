@@ -15,3 +15,8 @@ backend/storage/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# AI Studio assets & local artifacts
+public/assets/aistudio/
+.aistudio/
+

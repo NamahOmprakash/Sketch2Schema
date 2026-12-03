@@ -18,7 +18,7 @@ const PG_SCHEMA_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
 
 const DESTRUCTIVE_PATTERNS: { label: string; regex: RegExp }[] = [
   { label: 'DROP', regex: /\bDROP\b/i },
-  { label: 'DELETE', regex: /\bDELETE\b/i },
+  { label: 'DELETE', regex: /\bDELETE\s+FROM\b/i },
   { label: 'TRUNCATE', regex: /\bTRUNCATE\b/i },
   { label: 'ALTER COLUMN TYPE', regex: /\bALTER\s+COLUMN\s+[a-zA-Z_"][a-zA-Z0-9_".]*\s+(?:SET\s+DATA\s+)?TYPE\b/i },
 ];
@@ -64,6 +64,24 @@ const SQL_KEYWORDS = new Set([
   'RENAME',
   'TO',
   'DATA',
+  'ROLE',
+  'USER',
+  'WITH',
+  'LOGIN',
+  'PASSWORD',
+  'GRANT',
+  'USAGE',
+  'ALL',
+  'TABLES',
+  'SEQUENCES',
+  'IN',
+  'PRIVILEGES',
+  'DO',
+  'END',
+  'THEN',
+  'ELSIF',
+  'ELSE',
+  'LANGUAGE',
 ]);
 
 const SQL_DATATYPES = new Set([
@@ -178,6 +196,107 @@ export function validateSchemaName(name: string): string | null {
 }
 
 /**
+ * Validates a PostgreSQL login role / username.
+ */
+export function validatePgUsername(username: string): string | null {
+  const trimmed = username.trim();
+  if (!trimmed) {
+    return 'Enter a PostgreSQL username.';
+  }
+  if (!PG_SCHEMA_REGEX.test(trimmed)) {
+    return 'Username must start with a letter or underscore and use only letters, numbers, and underscores.';
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'postgres' || lower.startsWith('pg_')) {
+    return 'System role names ("postgres" or "pg_*") are reserved. Choose a custom username.';
+  }
+  return null;
+}
+
+/**
+ * Validates a PostgreSQL role password.
+ */
+export function validatePgPassword(password: string): string | null {
+  if (!password || !password.trim()) {
+    return 'Enter a password for the new PostgreSQL user.';
+  }
+  if (password.length < 8) {
+    return 'Password must be at least 8 characters long.';
+  }
+  return null;
+}
+
+/**
+ * Generates a strong PostgreSQL-safe password avoiding quote/backslash characters.
+ */
+export function generateStrongPassword(length = 16): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%^&*-_+=';
+  const all = upper + lower + digits + symbols;
+
+  const nextByte = (): number => {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      return buf[0];
+    }
+    return Math.floor(Math.random() * 0xffffffff);
+  };
+
+  const required = [
+    upper[nextByte() % upper.length],
+    lower[nextByte() % lower.length],
+    digits[nextByte() % digits.length],
+    symbols[nextByte() % symbols.length],
+  ];
+
+  const chars = [...required];
+  while (chars.length < Math.max(8, length)) {
+    chars.push(all[nextByte() % all.length]);
+  }
+
+  // Fisher-Yates shuffle
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = nextByte() % (i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+
+  return chars.join('');
+}
+
+/**
+ * Emits deterministic PostgreSQL role provisioning and least-privilege schema grants.
+ * Password is masked in UI previews by default so secrets are not exposed in screenshots or logs.
+ */
+export function buildRoleProvisioningSql(
+  schema: string,
+  username: string,
+  password: string,
+  options: { maskPassword?: boolean } = {},
+): string {
+  const safeUser = username.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+  const safeSchema = schema.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'public';
+  const maskPassword = options.maskPassword ?? true;
+  const passwordLiteral = maskPassword
+    ? '********'
+    : password.replace(/'/g, "''");
+
+  return [
+    `-- Provision dedicated PostgreSQL login role for "${safeSchema}"`,
+    `CREATE ROLE ${safeUser} WITH LOGIN PASSWORD '${passwordLiteral}';`,
+    `GRANT USAGE, CREATE ON SCHEMA ${safeSchema} TO ${safeUser};`,
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${safeSchema} TO ${safeUser};`,
+    `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${safeSchema} TO ${safeUser};`,
+    `ALTER DEFAULT PRIVILEGES IN SCHEMA ${safeSchema}`,
+    `  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${safeUser};`,
+  ].join('\n');
+}
+
+/**
  * Validates Step 1 upload inputs prior to calling the webhook.
  */
 export function validateUploadForm(params: {
@@ -185,6 +304,9 @@ export function validateUploadForm(params: {
   mode: WorkflowMode;
   targetSchema: string;
   dbConnectionUrl: string;
+  createDbUser?: boolean;
+  dbUsername?: string;
+  dbPassword?: string;
 }): { valid: boolean; errors: Record<string, string> } {
   const errors: Record<string, string> = {};
 
@@ -209,6 +331,17 @@ export function validateUploadForm(params: {
     const schemaError = validateSchemaName(trimmedSchema);
     if (schemaError) {
       errors.targetSchema = schemaError;
+    }
+  }
+
+  if (params.createDbUser) {
+    const userError = validatePgUsername(params.dbUsername ?? '');
+    if (userError) {
+      errors.dbUsername = userError;
+    }
+    const passError = validatePgPassword(params.dbPassword ?? '');
+    if (passError) {
+      errors.dbPassword = passError;
     }
   }
 

@@ -6,8 +6,9 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type { AuthUser } from '../types/saas';
+import { isUsingMocks } from '../services/api';
 import * as saasApi from '../services/saasApi';
+import type { AuthUser } from '../types/saas';
 
 type AuthContextValue = {
   user: AuthUser | null;
@@ -19,17 +20,23 @@ type AuthContextValue = {
 
 const AuthContext = createContext<AuthContextValue>({
   user: null,
-  loading: true,
+  loading: false,
   refreshUser: async () => null,
   setUser: () => {},
   signOut: async () => {},
 });
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const mocksEnabled = isUsingMocks();
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!mocksEnabled);
 
   const refreshUser = useCallback(async (): Promise<AuthUser | null> => {
+    if (isUsingMocks()) {
+      setUser(null);
+      setLoading(false);
+      return null;
+    }
     try {
       const res = await saasApi.fetchMe();
       setUser(res.user);
@@ -43,8 +50,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    void refreshUser();
-  }, [refreshUser]);
+    if (!mocksEnabled) {
+      void refreshUser();
+    }
+  }, [mocksEnabled, refreshUser]);
 
   const signOut = useCallback(async () => {
     try {

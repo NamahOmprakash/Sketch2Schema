@@ -15,7 +15,7 @@ test('mockListSchemas returns available schemas', async () => {
   assert.ok(res.schemas.includes('ecommerce_v1'));
 });
 
-test('mock workflow runs full 5-step create flow and applies user clarification answers to DDL', async () => {
+test('mock workflow runs full 5-step create flow and applies user clarification answers and DB role provisioning to DDL', async () => {
   const file = new File(['dummy'], 'university_er_notebook.jpg', {
     type: 'image/jpeg',
   });
@@ -24,6 +24,9 @@ test('mock workflow runs full 5-step create flow and applies user clarification 
     file,
     mode: 'create',
     target_schema: 'campus_2026',
+    create_db_user: true,
+    db_username: 'campus_admin',
+    db_password: 'StrongPassword99!',
   });
   assert.equal(step1.status, 'needs_clarification');
   assert.equal(step1.questions.length, 2);
@@ -39,6 +42,7 @@ test('mock workflow runs full 5-step create flow and applies user clarification 
   assert.equal(step2.target_schema, 'campus_2026');
   assert.ok(step2.sql_preview.includes('reg_id SERIAL PRIMARY KEY'));
   assert.ok(step2.sql_preview.includes('course_instructors'));
+  assert.ok(step2.sql_preview.includes('CREATE ROLE campus_admin WITH LOGIN PASSWORD'));
 
   const step3 = await mockResumeWorkflow(step2.resume_url, {
     approved: true,
@@ -49,6 +53,8 @@ test('mock workflow runs full 5-step create flow and applies user clarification 
   assert.equal(step3.verification.duplicate_pk_blocked, true);
   assert.equal(step3.verification.bad_fk_blocked, true);
   assert.equal(step3.verification.null_pk_blocked, true);
+  assert.equal(step3.created_role?.username, 'campus_admin');
+  assert.equal(step3.created_role?.schema, 'campus_2026');
   assert.ok(step3.tables.some((t) => t.name === 'enrollments' && t.columns.includes('reg_id')));
 });
 

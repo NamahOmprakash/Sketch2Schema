@@ -1,4 +1,5 @@
-import { Check, RotateCcw } from 'lucide-react';
+import { Check, Clock, Database, RotateCcw, Sparkles, User } from 'lucide-react';
+import type { AuthUser, BackendHealthAI } from '../types/saas';
 import type { WizardStep } from '../types/workflow';
 
 type TopHeaderProps = {
@@ -7,6 +8,12 @@ type TopHeaderProps = {
   hasError: boolean;
   canReset: boolean;
   onReset: () => void;
+  isLiveBackend?: boolean;
+  user?: AuthUser | null;
+  aiInfo?: BackendHealthAI;
+  onOpenAuth?: () => void;
+  onOpenConnections?: () => void;
+  onOpenHistory?: () => void;
 };
 
 const STEPS: { id: WizardStep; label: string }[] = [
@@ -23,47 +30,36 @@ export function TopHeader({
   hasError,
   canReset,
   onReset,
+  isLiveBackend = false,
+  user = null,
+  aiInfo,
+  onOpenAuth,
+  onOpenConnections,
+  onOpenHistory,
 }: TopHeaderProps) {
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-6xl items-center justify-between gap-6 px-4 py-3.5 sm:px-6 lg:px-8">
+    <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#080A0C]/95">
+      <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3.5 sm:px-6 lg:px-8">
         {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
           onClick={canReset ? onReset : undefined}
-          className={`flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 rounded-md ${
+          className={`flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#78E3F5] focus-visible:ring-offset-2 focus-visible:ring-offset-[#080A0C] rounded-[2px] ${
             canReset ? 'cursor-pointer' : 'cursor-default'
           }`}
           aria-label="Sketch2Schema home"
         >
-          <span
-            aria-hidden="true"
-            className="flex h-7 w-7 items-center justify-center rounded-md bg-slate-900 text-white"
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 16 16"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <rect x="1.5" y="2" width="5" height="4" rx="0.75" stroke="currentColor" strokeWidth="1.5" />
-              <rect x="9.5" y="10" width="5" height="4" rx="0.75" stroke="currentColor" strokeWidth="1.5" />
-              <path d="M6.5 4H10.5L12 6.5L10.5 9H9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M4 6V12H9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </span>
-          <span className="font-[var(--font-display)] text-base font-bold tracking-tight text-slate-900">
-            Sketch2Schema
+          <span className="font-mono text-sm font-semibold tracking-[0.14em] text-[#E9EEEF]">
+            SKETCH2SCHEMA
           </span>
         </button>
 
-        {/* Zone 2: 5-Step Progress Stepper */}
+        {/* Zone 2: 5-Step Precision Progress Stepper */}
         <nav
           aria-label="Workflow steps"
-          className="hidden md:flex items-center gap-1.5 overflow-x-auto"
+          className="hidden lg:flex items-center gap-0.5 min-w-0 overflow-x-auto"
         >
-          <ol className="flex items-center gap-1">
+          <ol className="flex items-center gap-0.5">
             {STEPS.map((step, index) => {
               const isCompleted = !hasError && currentStep > step.id;
               const isActive = !hasError && currentStep === step.id;
@@ -73,21 +69,21 @@ export function TopHeader({
                 <li key={step.id} className="flex items-center">
                   <div
                     aria-current={isActive ? 'step' : undefined}
-                    className={`flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                    className={`flex items-center gap-1.5 rounded-[2px] px-2 py-1 font-mono text-[11px] whitespace-nowrap shrink-0 ${
                       isActive
-                        ? 'bg-slate-900 text-white'
+                        ? 'bg-[#78E3F5] text-[#080A0C] font-semibold'
                         : isCompleted && !isSkipped
-                        ? 'text-slate-900'
-                        : 'text-slate-400'
+                        ? 'text-[#E9EEEF]'
+                        : 'text-[#63727D]'
                     }`}
                   >
                     <span
-                      className={`flex h-4 w-4 items-center justify-center rounded-full text-[11px] font-mono tabular-nums ${
+                      className={`flex h-4 w-4 items-center justify-center rounded-[2px] text-[10px] font-mono tabular-nums ${
                         isActive
-                          ? 'bg-white/20 text-white'
+                          ? 'bg-[#080A0C]/15 text-[#080A0C]'
                           : isCompleted && !isSkipped
-                          ? 'bg-emerald-600 text-white'
-                          : 'border border-slate-300 text-slate-500'
+                          ? 'bg-[#78E3F5]/15 text-[#78E3F5]'
+                          : 'border border-white/15 text-[#8896A0]'
                       }`}
                     >
                       {isCompleted && !isSkipped ? (
@@ -96,15 +92,17 @@ export function TopHeader({
                         step.id
                       )}
                     </span>
-                    <span className={isSkipped ? 'line-through text-slate-400' : ''}>
+                    <span className={isSkipped ? 'line-through text-[#63727D]' : ''}>
                       {step.label}
                     </span>
                   </div>
                   {index < STEPS.length - 1 && (
                     <span
                       aria-hidden="true"
-                      className={`mx-0.5 h-px w-4 shrink-0 ${
-                        !hasError && currentStep > step.id ? 'bg-slate-400' : 'bg-slate-200'
+                      className={`mx-0.5 h-px w-2.5 shrink-0 ${
+                        !hasError && currentStep > step.id
+                          ? 'bg-[#78E3F5]/45'
+                          : 'bg-white/10'
                       }`}
                     />
                   )}
@@ -114,19 +112,70 @@ export function TopHeader({
           </ol>
         </nav>
 
-        {/* Zone 3: Single Primary Contextual Action */}
-        <div className="flex items-center shrink-0">
+        {/* Zone 3: Workspace Controls & Single Contextual Action */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {isLiveBackend && (
+            <>
+              <span
+                title={
+                  aiInfo
+                    ? `${aiInfo.vision_provider}: ${aiInfo.vision_model}`
+                    : 'Live backend'
+                }
+                className="hidden xl:inline-flex items-center gap-1 rounded-[2px] border border-[#78E3F5]/30 bg-[#78E3F5]/10 px-2 py-1 font-mono text-[10px] font-medium uppercase tracking-wider text-[#78E3F5]"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>{aiInfo?.vision_provider === 'gemini' ? 'Gemini' : 'Ollama'}</span>
+              </span>
+
+              {user && onOpenConnections && (
+                <button
+                  type="button"
+                  onClick={onOpenConnections}
+                  className="inline-flex items-center gap-1 rounded-[2px] border border-white/[0.12] bg-[#0D1115] px-2 py-1 font-mono text-[11px] text-[#C8D2D8] hover:border-[#78E3F5]/55 hover:text-[#78E3F5] transition-colors"
+                >
+                  <Database className="h-3 w-3" />
+                  <span className="hidden sm:inline">DB</span>
+                </button>
+              )}
+
+              {user && onOpenHistory && (
+                <button
+                  type="button"
+                  onClick={onOpenHistory}
+                  className="inline-flex items-center gap-1 rounded-[2px] border border-white/[0.12] bg-[#0D1115] px-2 py-1 font-mono text-[11px] text-[#C8D2D8] hover:border-[#78E3F5]/55 hover:text-[#78E3F5] transition-colors"
+                >
+                  <Clock className="h-3 w-3" />
+                  <span className="hidden lg:inline">History</span>
+                </button>
+              )}
+
+              {onOpenAuth && (
+                <button
+                  type="button"
+                  onClick={onOpenAuth}
+                  className="inline-flex items-center gap-1 rounded-[2px] border border-white/[0.12] bg-[#0D1115] px-2 py-1 font-mono text-[11px] text-[#E9EEEF] hover:border-[#78E3F5]/55 hover:text-[#78E3F5] transition-colors max-w-[110px]"
+                >
+                  <User className="h-3 w-3 shrink-0 text-[#78E3F5]" />
+                  <span className="truncate">
+                    {user ? user.full_name.split(' ')[0] : 'Sign In'}
+                  </span>
+                </button>
+              )}
+            </>
+          )}
+
           {canReset ? (
             <button
               type="button"
               onClick={onReset}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              className="inline-flex items-center gap-1 rounded-[2px] border border-white/[0.16] bg-[#0D1115] px-2.5 py-1 font-mono text-[11px] font-medium text-[#E9EEEF] hover:border-[#78E3F5]/60 hover:text-[#78E3F5] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#78E3F5]"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
+              <RotateCcw className="h-3 w-3" />
               <span>Start Over</span>
             </button>
           ) : (
-            <span className="text-xs font-medium text-slate-500 whitespace-nowrap shrink-0">
+            <span className="font-mono text-[11px] text-[#8896A0] tabular-nums whitespace-nowrap shrink-0">
               Step {currentStep} of 5
             </span>
           )}
@@ -134,9 +183,9 @@ export function TopHeader({
       </div>
 
       {/* Compact mobile progress strip */}
-      <div className="border-t border-slate-100 bg-slate-50 px-4 py-2 md:hidden">
+      <div className="border-t border-white/[0.06] bg-[#0A0D10] px-4 py-2 lg:hidden">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-medium text-slate-900">
+          <span className="font-mono text-[#E9EEEF]">
             {hasError
               ? 'Pipeline Halted'
               : `Step ${currentStep} of 5 · ${STEPS[currentStep - 1].label}`}
@@ -145,12 +194,12 @@ export function TopHeader({
             {STEPS.map((step) => (
               <span
                 key={step.id}
-                className={`h-1.5 w-5 rounded-full ${
+                className={`h-1 w-5 rounded-[1px] ${
                   hasError && currentStep === step.id
-                    ? 'bg-red-600'
+                    ? 'bg-red-400'
                     : currentStep >= step.id
-                    ? 'bg-slate-900'
-                    : 'bg-slate-200'
+                    ? 'bg-[#78E3F5]'
+                    : 'bg-white/15'
                 }`}
               />
             ))}

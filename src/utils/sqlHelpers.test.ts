@@ -2,13 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   analyzeSqlSafety,
+  buildRoleProvisioningSql,
   buildSqlFilename,
+  generateStrongPassword,
   tokenizeSql,
+  validatePgPassword,
+  validatePgUsername,
   validateSchemaName,
   validateUploadForm,
 } from './sqlHelpers';
 
-test('analyzeSqlSafety returns none for clean CREATE TABLE statements including ON DELETE actions', () => {
+test('analyzeSqlSafety returns none for clean CREATE TABLE statements including ON DELETE and GRANT privileges', () => {
   const sql = `
     -- DROP TABLE comment should be ignored
     CREATE SCHEMA IF NOT EXISTS college_db;
@@ -18,6 +22,8 @@ test('analyzeSqlSafety returns none for clean CREATE TABLE statements including 
       advisor_id INTEGER REFERENCES college_db.professor(professor_id) ON DELETE CASCADE,
       name VARCHAR(120) NOT NULL
     );
+    CREATE ROLE college_app WITH LOGIN PASSWORD '********';
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA college_db TO college_app;
   `;
   const report = analyzeSqlSafety(sql, 'create');
   assert.equal(report.level, 'none');
@@ -62,7 +68,39 @@ test('validateSchemaName accepts valid identifiers and rejects invalid ones', ()
   assert.notEqual(validateSchemaName('bad-schema-name'), null);
 });
 
-test('validateUploadForm enforces file presence, schema requirement in update mode, and postgres URL format', () => {
+test('validatePgUsername and validatePgPassword enforce PostgreSQL role rules', () => {
+  assert.equal(validatePgUsername('college_app'), null);
+  assert.notEqual(validatePgUsername(''), null);
+  assert.notEqual(validatePgUsername('postgres'), null);
+  assert.notEqual(validatePgUsername('pg_monitor'), null);
+  assert.notEqual(validatePgUsername('9baduser'), null);
+
+  assert.equal(validatePgPassword('StrongPass!99'), null);
+  assert.notEqual(validatePgPassword(''), null);
+  assert.notEqual(validatePgPassword('short7'), null);
+});
+
+test('generateStrongPassword returns at least 16 chars with mixed classes and no quotes', () => {
+  const pwd = generateStrongPassword(16);
+  assert.equal(pwd.length, 16);
+  assert.match(pwd, /[A-Z]/);
+  assert.match(pwd, /[a-z]/);
+  assert.match(pwd, /[0-9]/);
+  assert.ok(!pwd.includes("'"));
+});
+
+test('buildRoleProvisioningSql generates CREATE ROLE and schema GRANT statements', () => {
+  const masked = buildRoleProvisioningSql('college_db', 'college_app', 'Secret123!');
+  assert.ok(masked.includes("CREATE ROLE college_app WITH LOGIN PASSWORD '********';"));
+  assert.ok(masked.includes('GRANT USAGE, CREATE ON SCHEMA college_db TO college_app;'));
+
+  const unmasked = buildRoleProvisioningSql('college_db', 'college_app', "P@ss'123", {
+    maskPassword: false,
+  });
+  assert.ok(unmasked.includes("PASSWORD 'P@ss''123'"));
+});
+
+test('validateUploadForm enforces file presence, schema requirement in update mode, DB user fields, and postgres URL format', () => {
   const mockFile = new File(['abc'], 'diagram.png', { type: 'image/png' });
 
   const missingFile = validateUploadForm({
@@ -92,11 +130,27 @@ test('validateUploadForm enforces file presence, schema requirement in update mo
   assert.equal(badDbUrl.valid, false);
   assert.ok(badDbUrl.errors.dbConnectionUrl);
 
+  const badRole = validateUploadForm({
+    file: mockFile,
+    mode: 'create',
+    targetSchema: 'college_db',
+    dbConnectionUrl: '',
+    createDbUser: true,
+    dbUsername: 'postgres',
+    dbPassword: '123',
+  });
+  assert.equal(badRole.valid, false);
+  assert.ok(badRole.errors.dbUsername);
+  assert.ok(badRole.errors.dbPassword);
+
   const valid = validateUploadForm({
     file: mockFile,
     mode: 'update',
     targetSchema: 'college_db',
     dbConnectionUrl: 'postgresql://postgres:secret@localhost:5432/app',
+    createDbUser: true,
+    dbUsername: 'campus_writer',
+    dbPassword: 'StrongPassword99!',
   });
   assert.equal(valid.valid, true);
 });

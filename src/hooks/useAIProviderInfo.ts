@@ -1,16 +1,23 @@
 import { useEffect, useState } from 'react';
+import { isUsingMocks } from '../services/api';
 import { DEFAULT_AI_PROVIDER_INFO, getCachedHealth } from '../services/saasApi';
-import type { BackendHealthAI } from '../types/saas';
+import type { BackendHealth, BackendHealthAI } from '../types/saas';
 
-/** Returns non-sensitive backend AI provider metadata, falling back to configured Ollama defaults. */
-export function useAIProviderInfo(): BackendHealthAI {
+export function useAIProviderInfo(): {
+  aiInfo: BackendHealthAI;
+  health: BackendHealth | null;
+} {
   const [aiInfo, setAiInfo] = useState<BackendHealthAI>(DEFAULT_AI_PROVIDER_INFO);
+  const [health, setHealth] = useState<BackendHealth | null>(null);
 
   useEffect(() => {
+    if (isUsingMocks()) return;
     let cancelled = false;
-    getCachedHealth().then((health) => {
-      if (!cancelled && health?.ai) {
-        setAiInfo(health.ai);
+    getCachedHealth().then((res) => {
+      if (cancelled || !res) return;
+      setHealth(res);
+      if (res.ai) {
+        setAiInfo(res.ai);
       }
     });
     return () => {
@@ -18,5 +25,5 @@ export function useAIProviderInfo(): BackendHealthAI {
     };
   }, []);
 
-  return aiInfo;
+  return { aiInfo, health };
 }
