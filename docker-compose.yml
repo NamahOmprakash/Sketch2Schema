@@ -31,11 +31,36 @@ services:
       APP_HOST: 0.0.0.0
       APP_PORT: 8000
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-sketch2schema}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:3000}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173}
-      ALLOWED_CONNECTION_HOSTS: ${ALLOWED_CONNECTION_HOSTS:-localhost,127.0.0.1,postgres}
+      ALLOWED_CONNECTION_HOSTS: ${ALLOWED_CONNECTION_HOSTS:-*}
       ALLOW_CUSTOM_CONNECTIONS: ${ALLOW_CUSTOM_CONNECTIONS:-true}
+      ALLOW_PRIVATE_DB_HOSTS: ${ALLOW_PRIVATE_DB_HOSTS:-true}
+      UPLOAD_STORAGE_DIR: /app/storage/diagrams
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:-}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
+      ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
+      ENCRYPTION_PREVIOUS_KEYS: ${ENCRYPTION_PREVIOUS_KEYS:-}
+      N8N_S2S_HMAC_SECRET: ${N8N_S2S_HMAC_SECRET:-}
+      ORCHESTRATOR_MODE: ${ORCHESTRATOR_MODE:-direct}
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}
+      VISION_MODEL_PROVIDER: ${VISION_MODEL_PROVIDER:-gemini}
+      REASONING_MODEL_PROVIDER: ${REASONING_MODEL_PROVIDER:-gemini}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_VISION_MODEL: ${GEMINI_VISION_MODEL:-gemini-3.8-flash}
+      GEMINI_REASONING_MODEL: ${GEMINI_REASONING_MODEL:-gemini-3.8-flash}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-qwen2.5vl:7b}
+      OLLAMA_REASONING_MODEL: ${OLLAMA_REASONING_MODEL:-qwen3:8b}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-180}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - sketch2schema_uploads:/app/storage/diagrams
     ports:
       - "${BACKEND_HOST_PORT:-8000}:8000"
 
 volumes:
   sketch2schema_pgdata:
+  sketch2schema_uploads:

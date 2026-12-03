@@ -44,6 +44,31 @@ def _truncate(text: str, max_len: int | None) -> str:
     return text[:max_len]
 
 
+def _format_unique_text(
+    base_value: str,
+    row_index: int,
+    pool_len: int,
+    is_unique: bool,
+    max_len: int | None,
+) -> str:
+    """
+    Preserve readable domain strings for initial sample rows while appending a
+    deterministic suffix that fits within max_len when unique values exceed the pool
+    or come from verification probes.
+    """
+    if not is_unique or row_index < pool_len:
+        return _truncate(base_value, max_len)
+
+    suffix = f"_{row_index + 1}"
+    if max_len is None or max_len <= 0:
+        return f"{base_value}{suffix}"
+    if max_len <= len(suffix):
+        compact = format(row_index + 1, "x")
+        return compact[-max_len:].rjust(max_len, "0")
+    head_len = max_len - len(suffix)
+    return f"{base_value[:head_len]}{suffix}"
+
+
 def _extract_varchar_len(sql_type: str) -> int | None:
     match = re.match(r"^(?:VARCHAR|CHAR)\((\d+)\)$", sql_type.upper())
     return int(match.group(1)) if match else None
@@ -76,7 +101,7 @@ def _generate_scalar_value(
             return base + row_index
         if "age" in col_lower:
             return 20 + row_index
-        if "credit" in col_lower:
+        if "credit" in col_lower and not (col.unique or col.primary_key):
             return 3 + (row_index % 2)
         if "qty" in col_lower or "quantity" in col_lower or "stock" in col_lower:
             return (row_index + 1) * 5
@@ -90,7 +115,8 @@ def _generate_scalar_value(
             precision, scale = _extract_numeric_bounds(sql_type)
             int_digits = max(1, precision - scale)
             max_int = min(999, (10**int_digits) - 1)
-            base_val = min(max_int, 49 + row_index * 25)
+            raw_int = 49 + row_index * 25
+            base_val = (raw_int % max(1, max_int + 1)) if (col.unique or col.primary_key) else min(max_int, raw_int)
             if scale > 0:
                 frac = "50"[:scale].ljust(scale, "0")
                 return Decimal(f"{base_val}.{frac}")
@@ -117,43 +143,108 @@ def _generate_scalar_value(
     if "email" in col_lower:
         first = _FIRST_NAMES[row_index % len(_FIRST_NAMES)].lower()
         val = f"{first}{row_index + 1}@example.com"
+        if max_len is not None and len(val) > max_len and (col.unique or col.primary_key):
+            tag = f"{row_index + 1}@x.co"
+            if max_len <= len(tag):
+                return _format_unique_text(first, row_index, 0, True, max_len)
+            return f"{first[: max_len - len(tag)]}{tag}"
         return _truncate(val, max_len)
 
     if "phone" in col_lower or "mobile" in col_lower:
-        return _truncate(f"+1-415-555-010{row_index + 1}", max_len)
+        return _format_unique_text(
+            f"+1-415-555-{1000 + (row_index % 9000):04d}",
+            row_index,
+            9000,
+            col.unique or col.primary_key,
+            max_len,
+        )
 
     if "url" in col_lower or "website" in col_lower:
         return _truncate(f"https://example.com/{table_lower}/{row_index + 1}", max_len)
 
     if "status" in col_lower or "state" in col_lower:
-        return _truncate(_STATUSES[row_index % len(_STATUSES)], max_len)
+        return _format_unique_text(
+            _STATUSES[row_index % len(_STATUSES)],
+            row_index,
+            len(_STATUSES),
+            col.unique or col.primary_key,
+            max_len,
+        )
 
     if "city" in col_lower or "location" in col_lower or "address" in col_lower:
-        return _truncate(_CITIES[row_index % len(_CITIES)], max_len)
+        return _format_unique_text(
+            _CITIES[row_index % len(_CITIES)],
+            row_index,
+            len(_CITIES),
+            col.unique or col.primary_key,
+            max_len,
+        )
 
     if "course" in table_lower and ("name" in col_lower or "title" in col_lower):
-        return _truncate(_COURSE_TITLES[row_index % len(_COURSE_TITLES)], max_len)
+        return _format_unique_text(
+            _COURSE_TITLES[row_index % len(_COURSE_TITLES)],
+            row_index,
+            len(_COURSE_TITLES),
+            col.unique or col.primary_key,
+            max_len,
+        )
 
     if "department" in table_lower or "dept" in table_lower:
         if "name" in col_lower or "title" in col_lower:
-            return _truncate(_DEPT_NAMES[row_index % len(_DEPT_NAMES)], max_len)
+            return _format_unique_text(
+                _DEPT_NAMES[row_index % len(_DEPT_NAMES)],
+                row_index,
+                len(_DEPT_NAMES),
+                col.unique or col.primary_key,
+                max_len,
+            )
 
     if "product" in table_lower and ("name" in col_lower or "title" in col_lower):
-        return _truncate(_PRODUCT_NAMES[row_index % len(_PRODUCT_NAMES)], max_len)
+        return _format_unique_text(
+            _PRODUCT_NAMES[row_index % len(_PRODUCT_NAMES)],
+            row_index,
+            len(_PRODUCT_NAMES),
+            col.unique or col.primary_key,
+            max_len,
+        )
 
     if "name" in col_lower:
-        if col.unique or table_lower in {"student", "professor", "customer", "employee", "user"}:
-            return _truncate(_FULL_NAMES[row_index % len(_FULL_NAMES)], max_len)
+        if col.unique or col.primary_key or table_lower in {"student", "professor", "customer", "employee", "user"}:
+            return _format_unique_text(
+                _FULL_NAMES[row_index % len(_FULL_NAMES)],
+                row_index,
+                len(_FULL_NAMES),
+                col.unique or col.primary_key,
+                max_len,
+            )
         return _truncate(f"{table_name} {row_index + 1}", max_len)
 
     if "title" in col_lower:
-        return _truncate(_COURSE_TITLES[row_index % len(_COURSE_TITLES)], max_len)
+        return _format_unique_text(
+            _COURSE_TITLES[row_index % len(_COURSE_TITLES)],
+            row_index,
+            len(_COURSE_TITLES),
+            col.unique or col.primary_key,
+            max_len,
+        )
 
     if "code" in col_lower or "sku" in col_lower:
-        return _truncate(f"CODE-{row_index + 1:03d}", max_len)
+        return _format_unique_text(
+            f"CODE-{row_index + 1:03d}",
+            row_index,
+            999,
+            col.unique or col.primary_key,
+            max_len,
+        )
 
     if col.primary_key or col.unique:
-        return _truncate(f"{table_lower[:8]}_{row_index + 1}", max_len)
+        return _format_unique_text(
+            f"{table_lower[:8]}_{row_index + 1}",
+            row_index,
+            0,
+            True,
+            max_len,
+        )
 
     return _truncate(f"Sample {col.name} {row_index + 1}", max_len)
 

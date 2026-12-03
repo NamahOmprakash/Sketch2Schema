@@ -3,7 +3,7 @@
 This repository integrates all three team layers plus local Ollama AI inference:
 
 - **Frontend (`src/`):** React 19 + TypeScript + Vite 5-step wizard (`Upload` → `Analyze` → `Clarify` → `Approve SQL` → `Results`).
-- **Orchestration (`n8n/`):** 50-node n8n workflow (`n8n/Sketch2Schema.json`) handling upload validation, multimodal vision extraction (`ollama` | `gemini` | `openai`), ER auditing/clarification (`ollama` | `gemini` | `openai`), human-in-the-loop Wait/Resume gates, and bounded self-repair.
+- **Orchestration (`n8n/`):** Streamlined 36-node (+ 6 Sticky Notes) n8n workflow (`n8n/Sketch2Schema.json`) handling upload validation, multimodal vision extraction (`ollama` | `gemini` | `openai`), ER auditing/clarification (`ollama` | `gemini` | `openai`), human-in-the-loop Wait/Resume gates, and bounded self-repair.
 - **Local AI (`ollama`):** Ollama runtime (`qwen2.5vl:7b` vision, `qwen3:8b` reasoning) via Docker container (`http://ollama:11434`) or native Apple Silicon Mac Metal GPU (`http://host.docker.internal:11434`).
 - **Backend (`backend/`):** FastAPI + SQLAlchemy + PostgreSQL deterministic ER-to-SQL compiler, server-side preview store, transactional executor, sample data seeder, and savepoint verification engine.
 
@@ -105,8 +105,9 @@ See [n8n/docs/ollama-setup.md](n8n/docs/ollama-setup.md) for full Apple Silicon 
 
 ---
 
-## 5. Known Integration Limitations
+## 5. Multi-User SaaS Architecture Notes
 
-- **`Update Existing Database` mode:** Backend `POST /api/schema/preview` compiles `CREATE SCHEMA` / `CREATE TABLE` DDL only (no automated `ALTER TABLE` diffs).
-- **Custom DB Connection URL (`Step1Upload`):** Backend `/api/schema/preview` and `/api/schema/execute-and-verify` target the backend's configured `DATABASE_URL` (`POST /api/connections/test` checks custom URLs separately).
-- **n8n Version:** Wait resume responses (`responseMode: "responseNode"`) require **n8n ≥ 1.47** (tested image `2.44.4`).
+- **Multi-User Isolation & External Target Execution:** Each authenticated user creates encrypted PostgreSQL connection profiles (`AES-256-GCM` bound to `user_id` AAD). Compiled DDL previews and executions run strictly inside isolated non-pooled transactions against the user's selected external PostgreSQL connection (`sketch2schema_internal` metadata stays isolated in the internal SaaS database).
+- **Google Gemini Primary Inference:** Defaults to `gemini-3.8-flash` (`GEMINI_API_KEY`) with local Ollama (`qwen2.5vl:7b` / `qwen3:8b`) optional fallback. Database passwords and URLs are never sent to AI models or returned to the browser.
+- **Production Deployment:** See [DEPLOYMENT.md](DEPLOYMENT.md) and `docker-compose.prod.yml` for HTTPS reverse proxy, secret requirements, key rotation, and SSRF protection defaults.
+- **Update Mode & n8n Version:** Deterministic schema compiler generates `CREATE SCHEMA` / `CREATE TABLE` DDL; n8n Wait resume responses require **n8n ≥ 1.47**.

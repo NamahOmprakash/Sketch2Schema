@@ -70,6 +70,7 @@ class SchemaPreviewRequest(BaseModel):
 
     project_id: str = Field(..., min_length=1, max_length=128)
     target_schema: str = Field(default="generated", min_length=1, max_length=63)
+    connection_id: str | None = Field(default=None, max_length=64)
     er_model: ERModelInput
 
 
@@ -81,6 +82,7 @@ class ExecuteAndVerifyRequest(BaseModel):
     project_id: str = Field(..., min_length=1, max_length=128)
     preview_id: str = Field(..., min_length=1, max_length=128)
     approved: bool
+    connection_id: str | None = Field(default=None, max_length=64)
 
 
 class ConnectionTestRequest(BaseModel):

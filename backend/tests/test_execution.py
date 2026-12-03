@@ -65,9 +65,10 @@ def _sample_college_payload(schema_name: str) -> dict:
     }
 
 
-def test_execution_requires_approval(client: TestClient) -> None:
+def test_execution_requires_approval(authed_client) -> None:
+    client, headers = authed_client
     preview_resp = client.post(
-        "/api/schema/preview", json=_sample_college_payload("test_unapproved")
+        "/api/schema/preview", json=_sample_college_payload("test_unapproved"), headers=headers
     )
     assert preview_resp.status_code == 200
     preview_id = preview_resp.json()["preview_id"]
@@ -79,16 +80,18 @@ def test_execution_requires_approval(client: TestClient) -> None:
             "preview_id": preview_id,
             "approved": False,
         },
+        headers=headers,
     )
     assert exec_resp.status_code == 400
     assert exec_resp.json()["error_code"] == "EXECUTION_NOT_APPROVED"
 
 
 def test_execution_rejects_mismatched_project_and_missing_preview(
-    client: TestClient,
+    authed_client,
 ) -> None:
+    client, headers = authed_client
     preview_resp = client.post(
-        "/api/schema/preview", json=_sample_college_payload("test_mismatch")
+        "/api/schema/preview", json=_sample_college_payload("test_mismatch"), headers=headers
     )
     preview_id = preview_resp.json()["preview_id"]
 
@@ -99,6 +102,7 @@ def test_execution_rejects_mismatched_project_and_missing_preview(
             "preview_id": preview_id,
             "approved": True,
         },
+        headers=headers,
     )
     assert mismatch_resp.status_code == 422
     assert mismatch_resp.json()["error_code"] == "PROJECT_MISMATCH"
@@ -110,20 +114,22 @@ def test_execution_rejects_mismatched_project_and_missing_preview(
             "preview_id": "preview_does_not_exist",
             "approved": True,
         },
+        headers=headers,
     )
     assert missing_resp.status_code == 404
     assert missing_resp.json()["error_code"] == "PREVIEW_NOT_FOUND"
 
 
 def test_end_to_end_execution_in_postgres(
-    client: TestClient, pg_manager
+    authed_client, pg_manager
 ) -> None:
+    client, headers = authed_client
     schema_name = "test_s2s_exec"
     drop_schema_if_exists(pg_manager, schema_name)
     try:
         # Preview step
         preview_resp = client.post(
-            "/api/schema/preview", json=_sample_college_payload(schema_name)
+            "/api/schema/preview", json=_sample_college_payload(schema_name), headers=headers
         )
         assert preview_resp.status_code == 200
         preview_id = preview_resp.json()["preview_id"]
@@ -136,6 +142,7 @@ def test_end_to_end_execution_in_postgres(
                 "preview_id": preview_id,
                 "approved": True,
             },
+            headers=headers,
         )
         assert exec_resp.status_code == 200
         data = exec_resp.json()
@@ -175,7 +182,19 @@ def test_end_to_end_execution_in_postgres(
         assert health_resp.status_code == 200
         assert health_resp.json()["database"] == "connected"
 
-        conn_resp = client.post("/api/connections/test", json={})
+        db_url = pg_manager.engine.url
+        conn_resp = client.post(
+            "/api/connections/test",
+            json={
+                "host": db_url.host or "localhost",
+                "port": db_url.port or 5433,
+                "database_name": db_url.database or "sketch2schema",
+                "username": db_url.username or "postgres",
+                "password": db_url.password or "postgres",
+                "ssl_mode": "prefer",
+            },
+            headers=headers,
+        )
         assert conn_resp.status_code == 200
         assert conn_resp.json()["status"] == "connected"
     finally:
@@ -246,8 +265,9 @@ def test_transaction_rollback_on_failure(pg_manager) -> None:
 
 
 def test_duplicate_table_returns_409_and_reserved_keywords_and_types_work(
-    client: TestClient, pg_manager
+    authed_client, pg_manager
 ) -> None:
+    client, headers = authed_client
     schema_name = "test_s2s_types_kw"
     drop_schema_if_exists(pg_manager, schema_name)
     try:
@@ -286,7 +306,7 @@ def test_duplicate_table_returns_409_and_reserved_keywords_and_types_work(
                 ],
             },
         }
-        p1 = client.post("/api/schema/preview", json=payload)
+        p1 = client.post("/api/schema/preview", json=payload, headers=headers)
         assert p1.status_code == 200
         preview_id_1 = p1.json()["preview_id"]
 
@@ -297,12 +317,13 @@ def test_duplicate_table_returns_409_and_reserved_keywords_and_types_work(
                 "preview_id": preview_id_1,
                 "approved": True,
             },
+            headers=headers,
         )
         assert exec1.status_code == 200
         assert exec1.json()["verification"]["overall_status"] == "passed"
 
         # Executing a second preview into the same schema with existing tables returns 409
-        p2 = client.post("/api/schema/preview", json=payload)
+        p2 = client.post("/api/schema/preview", json=payload, headers=headers)
         assert p2.status_code == 200
         exec2 = client.post(
             "/api/schema/execute-and-verify",
@@ -311,16 +332,27 @@ def test_duplicate_table_returns_409_and_reserved_keywords_and_types_work(
                 "preview_id": p2.json()["preview_id"],
                 "approved": True,
             },
+            headers=headers,
         )
         assert exec2.status_code == 409
         assert exec2.json()["error_code"] == "DUPLICATE_SCHEMA_OR_TABLE"
 
-        # Disallowed host in /api/connections/test is blocked safely
+        # Disallowed metadata host in /api/connections/test is blocked safely without leaking password
         bad_conn = client.post(
             "/api/connections/test",
-            json={"connection_url": "postgresql://user:secretpass@169.254.169.254:5432/db"},
+            json={
+                "host": "169.254.169.254",
+                "port": 5432,
+                "database_name": "db",
+                "username": "user",
+                "password": "secretpass",
+                "ssl_mode": "prefer",
+            },
+            headers=headers,
         )
-        assert bad_conn.status_code == 422
+        assert bad_conn.status_code == 200
+        assert bad_conn.json()["status"] == "failed"
+        assert bad_conn.json()["error_category"] == "ssrf_blocked"
         assert "secretpass" not in bad_conn.text
     finally:
         drop_schema_if_exists(pg_manager, schema_name)

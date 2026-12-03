@@ -44,8 +44,75 @@ class ValidationAppError(AppError):
         )
 
 
+class AuthenticationError(AppError):
+    """Raised when authentication fails or session is missing/expired."""
+
+    def __init__(
+        self,
+        error_code: str = "AUTHENTICATION_REQUIRED",
+        message: str = "Authentication required.",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            error_code=error_code,
+            message=message,
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            details=details,
+        )
+
+
+class AuthorizationError(AppError):
+    """Raised when an authenticated user lacks ownership or permission."""
+
+    def __init__(
+        self,
+        error_code: str = "FORBIDDEN",
+        message: str = "You do not have permission to access this resource.",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            error_code=error_code,
+            message=message,
+            status_code=status.HTTP_403_FORBIDDEN,
+            details=details,
+        )
+
+
+class ConflictAppError(AppError):
+    """Raised when creating a duplicate resource."""
+
+    def __init__(
+        self,
+        error_code: str = "CONFLICT",
+        message: str = "Resource already exists.",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            error_code=error_code,
+            message=message,
+            status_code=status.HTTP_409_CONFLICT,
+            details=details,
+        )
+
+
+class RateLimitError(AppError):
+    """Raised when rate limits are exceeded."""
+
+    def __init__(
+        self,
+        message: str = "Too many requests. Please wait before trying again.",
+        retry_after: int = 60,
+    ) -> None:
+        super().__init__(
+            error_code="RATE_LIMITED",
+            message=message,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            details={"retry_after_seconds": retry_after},
+        )
+
+
 class NotFoundAppError(AppError):
-    """Raised when a requested resource (preview, project) does not exist."""
+    """Raised when a requested resource (preview, project, connection) does not exist."""
 
     def __init__(
         self,
@@ -82,13 +149,15 @@ class DatabaseConnectionError(AppError):
 
     def __init__(
         self,
+        error_code: str = "DATABASE_CONNECTION_ERROR",
         message: str = "Unable to connect to PostgreSQL database.",
+        status_code: int = status.HTTP_503_SERVICE_UNAVAILABLE,
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
-            error_code="DATABASE_CONNECTION_ERROR",
+            error_code=error_code,
             message=message,
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            status_code=status_code,
             details=details,
         )
 
@@ -148,14 +217,13 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
-        logger.warning(
-            "AppError [%s]: %s | details=%s",
-            exc.error_code,
-            exc.message,
-            exc.details,
-        )
+        logger.warning("AppError [%s]: %s", exc.error_code, exc.message)
+        headers: dict[str, str] = {}
+        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            headers["Retry-After"] = str(exc.details.get("retry_after_seconds", 60))
         return JSONResponse(
             status_code=exc.status_code,
+            headers=headers,
             content=build_error_payload(exc.error_code, exc.message, exc.details),
         )
 
@@ -165,13 +233,13 @@ def register_exception_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         errors = [
             {
-                "field": ".".join(str(loc) for loc in err.get("loc", [])),
+                "field": ".".join(str(loc) for loc in err.get("loc", []) if loc != "password"),
                 "message": err.get("msg", "Invalid input"),
                 "type": err.get("type", "value_error"),
             }
             for err in exc.errors()
         ]
-        logger.warning("Request validation error: %s", errors)
+        logger.warning("Request validation error (%d issues)", len(errors))
         return JSONResponse(
             status_code=422,
             content=build_error_payload(

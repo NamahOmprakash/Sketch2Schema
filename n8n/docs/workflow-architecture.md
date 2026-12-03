@@ -1,78 +1,62 @@
 # Sketch2Schema — Workflow Architecture (`n8n/Sketch2Schema.json`)
 
-## High-Level Execution Flow (50 Nodes)
+## High-Level Execution Flow (36 Functional Nodes + 6 Visual Stage Notes)
+
+Organized into 5 color-coded swimlanes plus a shared Error Handling lane on the n8n canvas:
 
 ```mermaid
 flowchart TD
-    A["Frontend Webhook<br/>(POST /webhook/sketch2schema)"] --> B["Validate Input & Init State"]
-    B --> C{"Is Input Valid?"}
+    A["Frontend Webhook<br/>(POST /webhook/sketch2schema)"] --> B["Validate Upload"]
+    B --> C{"Upload Valid?"}
     C -- No --> ERR["Respond Error<br/>(HTTP 200 status=error)"]
-    C -- Yes --> VPO{"Is Vision Provider Ollama?"}
-    VPO -- Yes --> EIB["Extract Image Base64<br/>(binary.file → image_base64)"]
-    EIB --> POVR["Prepare Ollama Vision Request"]
-    POVR --> IOVR{"Is Ollama Vision Payload Ready?"}
-    IOVR -- No --> ERR
-    IOVR -- Yes --> VOLL["Vision: Ollama Analyze ER Diagram<br/>(POST /api/chat images=[b64])"]
-    VOLL -- err --> FVE["Format Vision Error"] --> ERR
-    VOLL -- ok --> NV["Normalize Vision & ER Model"]
-    VPO -- No --> SVP{"Select Vision Provider<br/>(openai vs gemini)"}
-    SVP -- openai --> VOAI["Vision: OpenAI Analyze ER Diagram"]
-    SVP -- gemini --> VGEM["Vision: Gemini Analyze ER Diagram"]
-    VOAI -- err --> FVE
-    VGEM -- err --> FVE
-    VOAI -- ok --> NV
-    VGEM -- ok --> NV
 
-    NV --> VR{"Vision Output Valid & Readable?"}
-    VR -- No --> ERR
-    VR -- Yes --> PAI["Prepare Agent Input"]
-    PAI --> APO{"Is Agent Provider Ollama?"}
-    APO -- Yes --> POAR["Prepare Ollama Agent Request"] --> AOLL["Agent: Ollama ER Auditor<br/>(POST /api/chat JSON Schema)"]
-    AOLL -- err --> FAE["Format Agent Error"] --> ERR
-    AOLL -- ok --> VAO["Validate Agent Output & Enforce Guardrails"]
-    APO -- No --> SCAP{"Select Cloud Agent Provider<br/>(openai vs gemini)"}
-    SCAP -- openai --> AAOAI["AI Agent: ER Auditor (OpenAI)<br/>+ OpenAI Chat Model + Parser"]
-    SCAP -- gemini --> AAGEM["AI Agent: ER Auditor & Planner<br/>+ Gemini Chat Model + Parser"]
-    AAOAI -- err --> FAE
-    AAGEM -- err --> FAE
-    AAOAI -- ok --> VAO
-    AAGEM -- ok --> VAO
+    C -- Yes --> SVA{"Select Vision AI<br/>(ollama | openai | gemini)"}
+    SVA -- ollama --> EIB["Extract Image Base64"] --> BOVR["Build Ollama Vision Request"] --> VOLL["Vision: Ollama<br/>(POST /api/chat images=[b64])"]
+    SVA -- openai --> VOAI["Vision: OpenAI"]
+    SVA -- gemini --> VGEM["Vision: Gemini"]
+    BOVR & VOLL & VOAI & VGEM -- err --> FAE["Format AI Error"] --> ERR
+    VOLL & VOAI & VGEM -- ok --> NVO["Normalize Vision Output"] --> DR{"Diagram Readable?"}
+    DR -- No --> ERR
 
-    VAO --> IAE{"Is Agent Error?"}
-    IAE -- Yes --> ERR
-    IAE -- No --> NC{"Needs Clarification?"}
-    NC -- Yes --> PCP["Prepare Clarification Payload"] --> RNC["Respond Needs Clarification"] --> WFC["Wait for Clarification"] --> AUC["Apply User Clarifications"] --> ICR{"Is Clarification Resume Valid?"}
-    ICR -- No --> ERR
-    ICR -- Yes --> PAI
+    DR -- Yes --> PRI["Prepare Reasoning Input"] --> SRA{"Select Reasoning AI<br/>(ollama | openai | gemini)"}
+    SRA -- ollama --> BORR["Build Ollama Reasoning Request"] --> ROLL["Reason: Ollama<br/>(POST /api/chat JSON Schema)"]
+    SRA -- openai --> ROAI["Reason: OpenAI (Responses JSON Schema)"]
+    SRA -- gemini --> RGEM["Reason: Gemini (JSON Message)"]
+    ROLL & ROAI & RGEM -- err --> FAE
+    ROLL & ROAI & RGEM -- ok --> VED["Validate ER & Decide"] --> RED{"Route ER Decision"}
 
-    NC -- No --> PBP["Prepare Backend Preview"] --> BSP["HTTP: POST /api/schema/preview"]
-    BSP -- err --> FBPE["Format Backend Preview Error"] --> ERR
-    BSP -- ok --> NPR["Normalize Preview Response"] --> IPV{"Is Preview Valid?"}
-    IPV -- No --> ERR
-    IPV -- Yes --> RNA["Respond Needs Approval"] --> WFA["Wait for Approval"] --> EAR["Evaluate Approval Response"] --> ISA{"Is SQL Approved?"}
-    ISA -- No --> ERR
-    ISA -- Yes --> BEV["HTTP: POST /api/schema/execute-and-verify"]
-    BEV -- err --> HEE["Handle Execution Error"] --> DVP
-    BEV -- ok --> EEV["Evaluate Execution & Verification"] --> DVP{"Did Verification Pass?"}
-    DVP -- Yes --> RFS["Respond Final Success<br/>(status=completed)"]
-    DVP -- No --> CASR{"Can Attempt Self-Repair?<br/>(repair_attempt < 2)"}
-    CASR -- Yes --> PAI
-    CASR -- No --> ERR
+    RED -- error --> ERR
+    RED -- needs_clarification --> SCP["Send Clarification Prompt"] --> WFC["Wait for Clarification"] --> AC["Apply Clarifications"] --> CV{"Clarification Valid?"}
+    CV -- No --> ERR
+    CV -- Yes --> PRI
+
+    RED -- ready_for_preview --> GSP["Generate SQL Preview<br/>(POST /api/schema/preview)"]
+    GSP -- err --> HBE["Handle Backend Error"]
+    GSP -- ok --> FSA["Format SQL Approval"]
+    FSA -- err --> HBE
+    FSA -- ok --> SSP["Send SQL Preview"] --> WSA["Wait for SQL Approval"] --> CSA["Check SQL Approval"] --> SA{"SQL Approved?"}
+    SA -- No --> ERR
+
+    SA -- Yes --> EVS["Execute & Verify SQL<br/>(POST /api/schema/execute-and-verify)"]
+    EVS -- err --> HBE --> RVR
+    EVS -- ok --> EV["Evaluate Verification"] --> RVR{"Route Verification Result"}
+    RVR -- completed --> SFR["Send Final Results<br/>(status=completed)"]
+    RVR -- repair --> PRI
+    RVR -- error --> ERR
 ```
 
 ---
 
-## Key Design Decisions for Local Ollama & Multi-Provider Support
+## Key Simplifications & Design Decisions
 
-1. **Binary Image Preservation (`Extract Image Base64`):**
-   - Uses `n8n-nodes-base.extractFromFile` (`operation: "binaryToPropery"`, `binaryPropertyName: "file"`, `keepSource: "both"`), which invokes n8n's `getBinaryDataBuffer` helper so real image bytes work in both `default` and `filesystem-v2` binary modes and inside n8n 2.x Task Runners.
-   - `Prepare Ollama Vision Request` passes raw base64 image data inside `messages[0].images` to `${OLLAMA_BASE_URL}/api/chat` with `format: "json"` and `think: false`.
-2. **Independent Provider Routing (`VISION_MODEL_PROVIDER` & `AGENT_MODEL_PROVIDER`):**
-   - Each provider (`ollama`, `gemini`, `openai`) uses an isolated branch rather than `ModelSelector`, preventing n8n from requiring credentials for unused cloud providers when running locally on Ollama.
-   - Ollama failures (`OLLAMA_UNAVAILABLE`, `MODEL_NOT_INSTALLED`, `MODEL_RESOURCE_EXHAUSTED`, `VISION_NOT_SUPPORTED_BY_MODEL`, `VISION_MODEL_TIMEOUT`, `AGENT_MODEL_TIMEOUT`) never fall back silently to paid external APIs.
-3. **Structured Output & Guardrails:**
-   - Ollama reasoning (`Agent: Ollama ER Auditor`) uses Ollama's native GBNF JSON Schema `format` parameter (`AGENT_SCHEMA_OBJ`) plus `think: false`.
-   - `Validate Agent Output & Enforce Guardrails` deterministically checks primary keys, relationship `entity_a`/`entity_b` references, cardinalities, raw SQL policy violations, PostgreSQL reserved keywords, and clarification loop bounds (`MAX_CLARIFICATION_ROUNDS`).
-4. **State Preservation Across Loops & Wait Nodes:**
-   - Every branch after a split, Wait, HTTP Request, or AI Agent reads from its guaranteed-executed predecessor via `$('Node Name').last().json` (`Validate Input & Init State`, `Prepare Agent Input`, `Prepare Clarification Payload`, `Prepare Backend Preview`, `Normalize Preview Response`, `Evaluate Approval Response`).
-   - `db_connection_url` is stored in `state.internal_db_url` only and stripped from `Prepare Agent Input`, `Prepare Backend Preview`, logs, and responses.
+1. **Clear `Switch` Routing & Visual Stage Notes:**
+   - Replaced nested `If` chains with 4 labeled `n8n-nodes-base.switch` nodes (`Select Vision AI`, `Select Reasoning AI`, `Route ER Decision`, `Route Verification Result`) and 6 canvas Sticky Notes marking each stage.
+   - Replaced multi-node LangChain Agent + Chat Model + Parser clusters with single direct `@n8n/n8n-nodes-langchain.openAi` (v2.1 `text/response`) and `@n8n/n8n-nodes-langchain.googleGemini` (v1.1 `text/message`) nodes.
+2. **Binary Image Preservation (`Extract Image Base64`):**
+   - Uses `n8n-nodes-base.extractFromFile` (`operation: "binaryToPropery"`, `binaryPropertyName: "file"`, `keepSource: "both"`) so image bytes work cleanly in both `default` and `filesystem-v2` binary modes.
+   - `Build Ollama Vision Request` encodes base64 into `messages[0].images` with `format: "json"` and `think: false`.
+3. **Unified Error Handlers (`Format AI Error` & `Handle Backend Error`):**
+   - `Format AI Error` handles failures from both Vision and Reasoning branches without silent cloud fallbacks (`OLLAMA_UNAVAILABLE`, `MODEL_NOT_INSTALLED`, `MODEL_RESOURCE_EXHAUSTED`, `VISION_NOT_SUPPORTED_BY_MODEL`, `MISSING_IMAGE_BYTES`, `IMAGE_TOO_LARGE`, timeouts).
+   - `Handle Backend Error` handles both Preview and Execution backend errors, routing repairable DDL errors back into bounded self-repair while halting immediately on `404`/`409`/`422`/`503`.
+4. **Loop-Safe State Tracking (`_step_seq`):**
+   - Multi-round clarification and repair loops increment `state._step_seq` and `state.stage` so shared error nodes always read the newest execution state, while keeping `state.internal_db_url` out of AI prompts, logs, and API responses.

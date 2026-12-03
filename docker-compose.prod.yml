@@ -1,0 +1,108 @@
+# Sketch2Schema Production Docker Compose Stack
+# TLS termination should run in front of port 8080 (Caddy, Nginx, Cloudflare, or ALB)
+# with X-Forwarded-Proto: https and HTTPS enabled.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sketch2schema_prod_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sketch2schema}
+      POSTGRES_USER: ${POSTGRES_USER:-sketch2schema_sys}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    # No public port mapping in production (internal Docker network only)
+    volumes:
+      - sketch2schema_prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sketch2schema_sys} -d ${POSTGRES_DB:-sketch2schema}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sketch2schema_prod_backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8000
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:?FRONTEND_BASE_URL is required (e.g. https://app.example.com)}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sketch2schema_sys}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-sketch2schema}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY (min 32 chars) is required}
+      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?ENCRYPTION_MASTER_KEY (min 32 chars) is required}
+      ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
+      ENCRYPTION_PREVIOUS_KEYS: ${ENCRYPTION_PREVIOUS_KEYS:-}
+      N8N_S2S_HMAC_SECRET: ${N8N_S2S_HMAC_SECRET:?N8N_S2S_HMAC_SECRET is required}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      COOKIE_SAMESITE: ${COOKIE_SAMESITE:-lax}
+      DEV_EXPOSE_RESET_TOKEN: "false"
+      ALLOW_CUSTOM_CONNECTIONS: "true"
+      ALLOW_PRIVATE_DB_HOSTS: "false"
+      ALLOWED_CONNECTION_HOSTS: ${ALLOWED_CONNECTION_HOSTS:-*}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-5}
+      UPLOAD_STORAGE_DIR: /app/storage/diagrams
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}
+      VISION_MODEL_PROVIDER: ${VISION_MODEL_PROVIDER:-gemini}
+      REASONING_MODEL_PROVIDER: ${REASONING_MODEL_PROVIDER:-gemini}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_VISION_MODEL: ${GEMINI_VISION_MODEL:-gemini-3.8-flash}
+      GEMINI_REASONING_MODEL: ${GEMINI_REASONING_MODEL:-gemini-3.8-flash}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
+    volumes:
+      - sketch2schema_prod_uploads:/app/storage/diagrams
+    expose:
+      - "8000"
+    networks:
+      - internal
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      args:
+        VITE_API_BASE_URL: ""
+        VITE_USE_MOCKS: "false"
+    container_name: sketch2schema_prod_frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${APP_HTTP_PORT:-8080}:8080"
+    networks:
+      - internal
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: sketch2schema_prod_ollama
+    profiles: ["local-ai"]
+    restart: unless-stopped
+    volumes:
+      - sketch2schema_prod_ollama:/root/.ollama
+    expose:
+      - "11434"
+    networks:
+      - internal
+
+volumes:
+  sketch2schema_prod_pgdata:
+  sketch2schema_prod_uploads:
+  sketch2schema_prod_ollama:
+
+networks:
+  internal:
+    driver: bridge

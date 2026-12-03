@@ -4,22 +4,22 @@ This directory contains the integrated n8n workflow, local Ollama setup & model 
 
 ## What the Workflow Does
 
-`n8n/Sketch2Schema.json` (50 nodes) orchestrates the full ER-diagram-to-PostgreSQL pipeline with local Ollama AI inference by default and optional Gemini/OpenAI switching:
+`n8n/Sketch2Schema.json` (36 functional nodes + 6 visual stage Sticky Notes) orchestrates the full ER-diagram-to-PostgreSQL pipeline with local Ollama AI inference by default and optional Gemini/OpenAI switching:
 
-1. **Webhook Intake & Validation:** Receives `POST /webhook/sketch2schema` (`multipart/form-data`) from the React frontend and validates the uploaded JPG/PNG image, file size (`MAX_IMAGE_SIZE_MB`), `mode` (`create` | `update`), `target_schema`, and configured `VISION_MODEL_PROVIDER` / `AGENT_MODEL_PROVIDER`.
-2. **Vision Extraction (`VISION_MODEL_PROVIDER=ollama | gemini | openai`):**
-   - **Ollama (default):** `Extract Image Base64` (`n8n-nodes-base.extractFromFile`) preserves real binary image bytes regardless of n8n binary storage mode and sends them as base64 in `messages[0].images` to `${OLLAMA_BASE_URL}/api/chat` (`qwen2.5vl:7b`, `format: "json"`, `think: false`).
-   - **Gemini / OpenAI:** Uses `@n8n/n8n-nodes-langchain.googleGemini` or `@n8n/n8n-nodes-langchain.openAi` image analysis.
-3. **Quality Gate & Normalization:** Rejects blurry/unreadable photos (`MIN_VISION_CONFIDENCE`) and normalizes extracted ER JSON without inventing missing facts.
-4. **AI Agent Auditing (`AGENT_MODEL_PROVIDER=ollama | gemini | openai`):**
-   - **Ollama (default):** Sends ER context to `${OLLAMA_BASE_URL}/api/chat` (`qwen3:8b`, GBNF JSON Schema `format`, `think: false`).
-   - **Gemini / OpenAI:** Uses `@n8n/n8n-nodes-langchain.agent` + `Structured Output Parser`.
-   - Deterministic `Validate Agent Output & Enforce Guardrails` checks primary keys, `entity_a`/`entity_b` endpoints, cardinalities, reserved words, and blocks raw SQL output.
-5. **Human-in-the-Loop Clarification (`Wait` node):** Emits `needs_clarification` with `job_id`, `resume_url`, `questions`, and `logs`, pauses via `Wait for Clarification`, and loops answers back to the AI Agent (max 3 rounds).
-6. **Backend SQL Preview:** Calls `POST ${BACKEND_URL}/api/schema/preview` with exact `SchemaPreviewRequest` JSON.
-7. **SQL Approval Gate (`Wait` node):** Returns `needs_approval` (`preview_id`, `sql_preview`, `er_summary`, `tables`, `warnings`, `resume_url`) and pauses until explicit `approved: true` or rejection.
-8. **Execution, Verification & Bounded Self-Repair:** Calls `POST ${BACKEND_URL}/api/schema/execute-and-verify`. Inspects `verification.overall_status` and all verification checks; on execution/verification failure, triggers bounded self-repair (max 2 attempts) requiring fresh preview and mandatory user re-approval.
-9. **Final Structured Response:** Returns `CompletedResponse` (`tables` with `columns: string[]`, real PostgreSQL `sample_rows`, `verification`, `repair_attempts`, `sql_final`, `logs`).
+1. **Webhook Intake & Validation (`Validate Upload`):** Receives `POST /webhook/sketch2schema` (`multipart/form-data`) from the React frontend and validates the uploaded JPG/PNG image, file size (`MAX_IMAGE_SIZE_MB`), `mode` (`create` | `update`), `target_schema`, and configured `VISION_MODEL_PROVIDER` / `AGENT_MODEL_PROVIDER`.
+2. **Vision Extraction (`Select Vision AI` — `ollama | gemini | openai`):**
+   - **Ollama (default):** `Extract Image Base64` (`n8n-nodes-base.extractFromFile`) preserves binary image bytes regardless of n8n binary storage mode and `Vision: Ollama` sends them as base64 in `messages[0].images` to `${OLLAMA_BASE_URL}/api/chat` (`qwen2.5vl:7b`, `format: "json"`, `think: false`).
+   - **Gemini / OpenAI:** Uses `@n8n/n8n-nodes-langchain.googleGemini` (`Vision: Gemini`) or `@n8n/n8n-nodes-langchain.openAi` (`Vision: OpenAI`).
+3. **Quality Gate & Normalization (`Normalize Vision Output`):** Rejects blurry/unreadable photos (`MIN_VISION_CONFIDENCE`) and normalizes extracted ER JSON without inventing missing facts.
+4. **AI Reasoning & Auditing (`Select Reasoning AI` — `ollama | gemini | openai`):**
+   - **Ollama (default):** Sends ER context via `Reason: Ollama` to `${OLLAMA_BASE_URL}/api/chat` (`qwen3:8b`, GBNF JSON Schema `format`, `think: false`).
+   - **Gemini / OpenAI:** Uses single-node `@n8n/n8n-nodes-langchain.openAi` (`Reason: OpenAI`, Responses JSON Schema) or `@n8n/n8n-nodes-langchain.googleGemini` (`Reason: Gemini`, JSON message).
+   - Deterministic `Validate ER & Decide` checks primary keys, `entity_a`/`entity_b` endpoints, cardinalities, reserved words, blocks raw SQL output, and prepares clarification or preview payloads.
+5. **Human-in-the-Loop Clarification (`Wait for Clarification`):** Emits `needs_clarification` with `job_id`, `resume_url`, `questions`, and `logs`, pauses, and loops answers back into reasoning (max 3 rounds).
+6. **Backend SQL Preview (`Generate SQL Preview`):** Calls `POST ${BACKEND_URL}/api/schema/preview` with exact `SchemaPreviewRequest` JSON.
+7. **SQL Approval Gate (`Wait for SQL Approval`):** `Format SQL Approval` returns `needs_approval` (`preview_id`, `sql_preview`, `er_summary`, `tables`, `warnings`, `resume_url`) and `Check SQL Approval` enforces explicit `approved: true` or rejection.
+8. **Execution, Verification & Bounded Self-Repair (`Execute & Verify SQL` + `Evaluate Verification`):** Calls `POST ${BACKEND_URL}/api/schema/execute-and-verify`, inspects all verification checks, and triggers bounded self-repair (max 2 attempts) on repairable DDL/verification failures.
+9. **Final Structured Response (`Send Final Results`):** Returns `CompletedResponse` (`tables` with `columns: string[]`, real PostgreSQL `sample_rows`, `verification`, `repair_attempts`, `sql_final`, `logs`).
 
 ---
 
@@ -27,7 +27,7 @@ This directory contains the integrated n8n workflow, local Ollama setup & model 
 
 ```text
 n8n/
-├── Sketch2Schema.json                # Importable 50-node n8n workflow
+├── Sketch2Schema.json                # Importable 36-node (+ 6 Sticky Notes) n8n workflow
 ├── README.md                         # Setup, import, testing & troubleshooting guide
 ├── .env.example                      # Non-secret environment variable template
 ├── scripts/

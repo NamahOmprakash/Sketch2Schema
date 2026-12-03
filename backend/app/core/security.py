@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 from urllib.parse import urlparse
 
-from app.utils.error_handler import ValidationAppError
+from app.utils.error_handler import DatabaseConnectionError, ValidationAppError
 
 # PostgreSQL SQL identifier rules: start with letter or underscore, up to 63 chars
 IDENTIFIER_REGEX = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
@@ -303,11 +304,158 @@ def validate_and_normalize_type(raw_type: str) -> str:
     )
 
 
-def validate_connection_url(connection_url: str, allowed_hosts: list[str]) -> str:
+ALLOWED_SSL_MODES: frozenset[str] = frozenset(
+    {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+)
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {"metadata.google.internal", "metadata", "169.254.169.254", "fd00:ec2::254"}
+)
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def validate_ssl_mode(ssl_mode: str) -> str:
+    cleaned = (ssl_mode or "require").strip().lower()
+    if cleaned not in ALLOWED_SSL_MODES:
+        raise ValidationAppError(
+            error_code="INVALID_SSL_MODE",
+            message=f"Unsupported SSL mode '{ssl_mode}'.",
+            details={"allowed": sorted(ALLOWED_SSL_MODES)},
+        )
+    return cleaned
+
+
+def is_blocked_ip(ip_str: str, allow_private_hosts: bool = False) -> bool:
     """
-    Validate a user-supplied PostgreSQL connection URL before testing it.
-    Prevents non-PostgreSQL schemes and blocks hosts outside the configured allowlist
-    (blocking cloud metadata endpoints / SSRF targets).
+    Determine whether an IPv4/IPv6 address is forbidden for outbound DB connections.
+    Cloud metadata, link-local, multicast, and unspecified addresses are ALWAYS blocked.
+    When allow_private_hosts=False, loopback, RFC1918/ULA private, reserved, and CGNAT
+    ranges are also blocked.
+    """
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return True
+
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+
+    if (
+        ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    ):
+        return True
+
+    if isinstance(ip_obj, ipaddress.IPv6Address) and str(ip_obj).lower() == "fd00:ec2::254":
+        return True
+
+    if allow_private_hosts:
+        return False
+
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_reserved
+        or not ip_obj.is_global
+    ):
+        return True
+
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return True
+
+    return False
+
+
+def resolve_and_validate_db_host(
+    host: str,
+    port: int,
+    *,
+    allowed_hosts: list[str],
+    allow_private_hosts: bool = False,
+) -> str:
+    """
+    Resolve host via DNS and verify EVERY returned IP against SSRF policies before
+    returning the pinned IPv4/IPv6 address (to prevent DNS rebinding TOCTOU attacks).
+    """
+    cleaned = (host or "").strip().lower().strip("[]")
+    if not cleaned or any(ch in cleaned for ch in (" ", "\t", "\n", "\r", "/", "?", "@", "#", "\\")):
+        raise ValidationAppError(
+            error_code="INVALID_CONNECTION_HOST",
+            message="Database host is invalid.",
+        )
+
+    if cleaned in _BLOCKED_METADATA_HOSTS:
+        raise ValidationAppError(
+            error_code="DISALLOWED_CONNECTION_HOST",
+            message="Connection to internal metadata or link-local endpoints is forbidden.",
+        )
+
+    normalized_allowlist = [h.strip().lower() for h in allowed_hosts if h.strip()]
+    if "*" not in normalized_allowlist and cleaned not in normalized_allowlist:
+        raise ValidationAppError(
+            error_code="DISALLOWED_CONNECTION_HOST",
+            message=f"Host '{cleaned}' is not permitted by server policy.",
+        )
+
+    # Check IP literals directly before getaddrinfo
+    try:
+        ip_literal = ipaddress.ip_address(cleaned)
+        if is_blocked_ip(str(ip_literal), allow_private_hosts=allow_private_hosts):
+            raise ValidationAppError(
+                error_code="DISALLOWED_CONNECTION_HOST",
+                message="Target database IP address belongs to a restricted network range.",
+            )
+        return str(ip_literal)
+    except ValueError:
+        pass
+
+    try:
+        addr_info = socket.getaddrinfo(cleaned, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise DatabaseConnectionError(
+            error_code="HOST_UNREACHABLE",
+            message=f"Could not resolve database hostname '{cleaned}'.",
+            status_code=400,
+        ) from exc
+
+    ipv4_ips: list[str] = []
+    ipv6_ips: list[str] = []
+    for family, _socktype, _proto, _canonname, sockaddr in addr_info:
+        if not sockaddr:
+            continue
+        ip_candidate = str(sockaddr[0]).split("%", 1)[0]
+        if is_blocked_ip(ip_candidate, allow_private_hosts=allow_private_hosts):
+            raise ValidationAppError(
+                error_code="DISALLOWED_CONNECTION_HOST",
+                message="Target database host resolves to a restricted network address.",
+            )
+        if family == socket.AF_INET:
+            if ip_candidate not in ipv4_ips:
+                ipv4_ips.append(ip_candidate)
+        else:
+            if ip_candidate not in ipv6_ips:
+                ipv6_ips.append(ip_candidate)
+
+    if ipv4_ips:
+        return ipv4_ips[0]
+    if ipv6_ips:
+        return ipv6_ips[0]
+    raise DatabaseConnectionError(
+        error_code="HOST_UNREACHABLE",
+        message=f"No reachable network address returned for '{cleaned}'.",
+        status_code=400,
+    )
+
+
+def validate_connection_url(
+    connection_url: str,
+    allowed_hosts: list[str],
+    *,
+    allow_private_hosts: bool = True,
+) -> str:
+    """
+    Validate a PostgreSQL connection URL before testing it.
+    Prevents non-PostgreSQL schemes and blocks restricted/SSRF hosts.
     """
     trimmed = connection_url.strip()
     if not trimmed:
@@ -331,28 +479,14 @@ def validate_connection_url(connection_url: str, allowed_hosts: list[str]) -> st
             message="Connection URL must include a valid hostname.",
         )
 
-    # Reject link-local / cloud metadata IPs unconditionally
-    try:
-        ip_obj = ipaddress.ip_address(hostname)
-        if ip_obj.is_link_local or ip_obj.is_multicast:
-            raise ValidationAppError(
-                error_code="DISALLOWED_CONNECTION_HOST",
-                message="Connection host IP address is not permitted.",
-                details={"host": hostname},
-            )
-    except ValueError:
-        pass
+    port = parsed.port or 5432
+    resolve_and_validate_db_host(
+        hostname,
+        port,
+        allowed_hosts=allowed_hosts,
+        allow_private_hosts=allow_private_hosts,
+    )
 
-    if "*" not in allowed_hosts and hostname not in allowed_hosts:
-        raise ValidationAppError(
-            error_code="DISALLOWED_CONNECTION_HOST",
-            message=(
-                f"Host '{hostname}' is not in the allowed connection hosts list."
-            ),
-            details={"host": hostname, "allowed_hosts": allowed_hosts},
-        )
-
-    # Normalize to SQLAlchemy psycopg3 driver URL
     if parsed.scheme.lower() in {"postgres", "postgresql"}:
         rest = trimmed.split("://", 1)[1]
         return f"postgresql+psycopg://{rest}"

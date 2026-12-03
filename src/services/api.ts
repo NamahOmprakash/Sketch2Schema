@@ -10,9 +10,7 @@ import {
   type ProgressCallback,
 } from './mockApi';
 
-const USE_MOCKS = (import.meta.env.VITE_USE_MOCKS ?? 'true') !== 'false';
-const N8N_WEBHOOK_URL =
-  import.meta.env.VITE_N8N_WEBHOOK_URL || 'http://localhost:5678/webhook/sketch2schema';
+const USE_MOCKS = (import.meta.env.VITE_USE_MOCKS ?? 'false') !== 'false';
 const API_BASE_URL =
   (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/+$/, '');
 
@@ -27,6 +25,7 @@ export async function listSchemas(): Promise<SchemasResponse> {
 
   const res = await fetch(`${API_BASE_URL}/api/schemas`, {
     method: 'GET',
+    credentials: 'include',
     headers: { Accept: 'application/json' },
   });
 
@@ -48,43 +47,19 @@ export async function analyzeDiagram(
     return mockAnalyzeDiagram(request, onProgress);
   }
 
-  onProgress?.({ stage: 'extracting' });
-
-  const formData = new FormData();
-  formData.append('file', request.file);
-  formData.append('mode', request.mode);
-  if (request.target_schema?.trim()) {
-    formData.append('target_schema', request.target_schema.trim());
-  }
-  if (request.notes?.trim()) {
-    formData.append('notes', request.notes.trim());
-  }
-  if (request.db_connection_url?.trim()) {
-    formData.append('db_connection_url', request.db_connection_url.trim());
-  }
-
-  const res = await fetch(N8N_WEBHOOK_URL, {
-    method: 'POST',
-    body: formData,
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    return {
-      status: 'error',
-      message: text || `Webhook request failed with status ${res.status}.`,
-      logs: [
-        {
-          step: 'Webhook Request',
-          tool: 'n8n_webhook',
-          message: `POST ${N8N_WEBHOOK_URL} returned HTTP ${res.status}.`,
-          timestamp: new Date().toISOString(),
-        },
-      ],
-    };
-  }
-
-  return (await res.json()) as WorkflowResponse;
+  return {
+    status: 'error',
+    message:
+      'Direct orchestration (ORCHESTRATOR_MODE=direct) uses /api/projects/{id}/analyze via saasApi instead of legacy n8n webhooks.',
+    logs: [
+      {
+        step: 'Direct Orchestration Guard',
+        tool: 'saas_api',
+        message: 'Use authenticated project workspace routes (/projects/:id/upload).',
+        timestamp: new Date().toISOString(),
+      },
+    ],
+  };
 }
 
 export async function resumeWorkflow(
@@ -96,31 +71,17 @@ export async function resumeWorkflow(
     return mockResumeWorkflow(resumeUrl, payload, onProgress);
   }
 
-  onProgress?.({
-    stage: payload.approved ? 'executing' : 'compiling',
-  });
-
-  const res = await fetch(resumeUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(payload),
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    return {
-      status: 'error',
-      message: text || `Resume webhook failed with status ${res.status}.`,
-      logs: [
-        {
-          step: 'Resume Workflow',
-          tool: 'n8n_wait_node',
-          message: `POST ${resumeUrl} returned HTTP ${res.status}.`,
-          timestamp: new Date().toISOString(),
-        },
-      ],
-    };
-  }
-
-  return (await res.json()) as WorkflowResponse;
+  return {
+    status: 'error',
+    message:
+      'Direct orchestration (ORCHESTRATOR_MODE=direct) uses /api/projects/{id}/clarifications and /approve via saasApi instead of n8n wait webhooks.',
+    logs: [
+      {
+        step: 'Direct Orchestration Guard',
+        tool: 'saas_api',
+        message: 'Use authenticated project workflow endpoints.',
+        timestamp: new Date().toISOString(),
+      },
+    ],
+  };
 }

@@ -54,6 +54,96 @@ def _unique_column_name(preferred: str, existing_lower: set[str]) -> str:
     return candidate
 
 
+_FK_ENTITY_ALIASES: dict[str, tuple[str, ...]] = {
+    "department": ("dept_id",),
+    "professor": ("prof_id",),
+    "employee": ("emp_id",),
+    "student": ("stud_id",),
+    "customer": ("cust_id",),
+}
+
+_REDUNDANT_ENTITY_ALIASES: dict[str, tuple[str, ...]] = {
+    "department": ("dept", "dept_name", "dept_title", "dept_code"),
+    "professor": ("prof", "prof_name"),
+    "employee": ("emp", "emp_name"),
+}
+
+
+def _fk_candidate_names(
+    parent_name: str,
+    parent_pk_name: str,
+    self_ref: bool,
+) -> list[str]:
+    """Return ordered lowercase column names likely intended as an FK to ``parent_name``."""
+    pk_lower = parent_pk_name.lower()
+    parent_lower = parent_name.lower()
+    if self_ref:
+        return [
+            f"parent_{pk_lower}",
+            f"parent_{parent_lower}_{pk_lower}",
+            f"parent_{parent_lower}_id",
+        ]
+
+    candidates: list[str] = []
+    if pk_lower != "id":
+        candidates.append(pk_lower)
+    for alias in (
+        f"{parent_lower}_{pk_lower}",
+        f"{parent_lower}_id",
+        *_FK_ENTITY_ALIASES.get(parent_lower, ()),
+    ):
+        if alias not in candidates:
+            candidates.append(alias)
+    return candidates
+
+
+def _find_existing_fk_column(
+    child_table: CompiledTable,
+    parent_name: str,
+    parent_pk_name: str,
+    cardinality: str,
+    self_ref: bool,
+) -> CompiledColumn | None:
+    """
+    Find an existing unlinked column on ``child_table`` that already represents
+    the foreign key to ``parent_name`` without clobbering generic surrogate PKs (e.g. ``id``).
+    """
+    col_by_lower = {c.name.lower(): c for c in child_table.columns}
+    parent_pk_lower = parent_pk_name.lower()
+    parent_lower = parent_name.lower()
+
+    for candidate in _fk_candidate_names(parent_name, parent_pk_name, self_ref):
+        existing = col_by_lower.get(candidate)
+        if existing is None or existing.foreign_key:
+            continue
+        if not existing.primary_key:
+            return existing
+        # Allow composite PKs or explicit non-generic 1:1 shared domain PKs (never generic "id")
+        is_composite_pk = len(child_table.primary_keys) > 1
+        is_explicit_shared_1to1 = (
+            cardinality == "1:1"
+            and not self_ref
+            and existing.name.lower() != "id"
+            and existing.name.lower() in {parent_pk_lower, f"{parent_lower}_{parent_pk_lower}", f"{parent_lower}_id"}
+        )
+        if is_composite_pk or is_explicit_shared_1to1:
+            return existing
+    return None
+
+
+def _redundant_descriptor_names(parent_name: str) -> set[str]:
+    """Return non-FK attribute names that duplicate a parent entity's identity when an FK exists."""
+    parent_lower = parent_name.lower()
+    names = {
+        parent_lower,
+        f"{parent_lower}_name",
+        f"{parent_lower}_title",
+        f"{parent_lower}_code",
+    }
+    names.update(_REDUNDANT_ENTITY_ALIASES.get(parent_lower, ()))
+    return names
+
+
 def _topological_sort_tables(tables: dict[str, CompiledTable]) -> list[CompiledTable]:
     """
     Order tables so referenced parent tables appear before child tables.
@@ -163,9 +253,30 @@ def compile_er_model(validated: ValidatedERModel) -> CompiledSchemaPlan:
             else:  # 1:1
                 if rel.fk_side == "entity_a":
                     parent_name, child_name = rel.entity_b, rel.entity_a
-                else:
+                elif rel.fk_side == "entity_b":
                     parent_name, child_name = rel.entity_a, rel.entity_b
-                    if rel.fk_side is None:
+                else:
+                    # Prefer placing FK on the side that already declares an explicit FK column
+                    ent_a = entity_map[rel.entity_a]
+                    ent_b = entity_map[rel.entity_b]
+                    a_has_fk = (
+                        len(ent_b.primary_keys) == 1
+                        and _find_existing_fk_column(
+                            tables[rel.entity_a], rel.entity_b, ent_b.primary_keys[0], "1:1", rel.entity_a == rel.entity_b
+                        )
+                        is not None
+                    )
+                    b_has_fk = (
+                        len(ent_a.primary_keys) == 1
+                        and _find_existing_fk_column(
+                            tables[rel.entity_b], rel.entity_a, ent_a.primary_keys[0], "1:1", rel.entity_a == rel.entity_b
+                        )
+                        is not None
+                    )
+                    if a_has_fk and not b_has_fk:
+                        parent_name, child_name = rel.entity_b, rel.entity_a
+                    else:
+                        parent_name, child_name = rel.entity_a, rel.entity_b
                         warnings.append(
                             f'1:1 relationship "{rel.name}" defaulted foreign key placement to "{child_name}" referencing "{parent_name}".'
                         )
@@ -188,27 +299,39 @@ def compile_er_model(validated: ValidatedERModel) -> CompiledSchemaPlan:
 
             child_table = tables[child_name]
             col_by_lower = {c.name.lower(): c for c in child_table.columns}
+            self_ref = parent_name == child_name
 
-            # Preferred FK column name: parent PK name unless self-referential or conflicting
-            if parent_name == child_name:
+            # Disambiguate when self-referencing, parent uses generic "id", or name already exists on child
+            if self_ref:
                 preferred_fk_col = f"parent_{parent_pk_name}"
+            elif parent_pk_name.lower() == "id" or parent_pk_name.lower() in col_by_lower:
+                preferred_fk_col = f"{parent_name.lower()}_{parent_pk_name}"
             else:
                 preferred_fk_col = parent_pk_name
 
-            existing_col = col_by_lower.get(preferred_fk_col.lower())
-            # Reuse existing column if it was explicitly included as an unlinked non-PK column
-            # (or even a PK column in a 1:1 identifying relationship)
-            if (
-                existing_col is not None
-                and not existing_col.foreign_key
-                and (not existing_col.primary_key or rel.cardinality == "1:1")
-            ):
+            existing_col = _find_existing_fk_column(
+                child_table,
+                parent_name,
+                parent_pk_name,
+                rel.cardinality,
+                self_ref,
+            )
+            is_one_to_one = rel.cardinality == "1:1"
+            on_delete = rel.on_delete or "RESTRICT"
+
+            if existing_col is not None:
                 fk_col_name = existing_col.name
+                if existing_col.type.upper() != fk_type.upper():
+                    warnings.append(
+                        f'Adjusted foreign key column "{child_name}"."{fk_col_name}" type from '
+                        f'"{existing_col.type}" to "{fk_type}" to match "{parent_name}"."{parent_pk_name}".'
+                    )
+                    existing_col.type = fk_type
                 existing_col.foreign_key = True
                 existing_col.references_table = parent_name
                 existing_col.references_column = parent_pk_name
-                existing_col.on_delete = rel.on_delete or "RESTRICT"
-                if rel.cardinality == "1:1" and not existing_col.primary_key:
+                existing_col.on_delete = on_delete
+                if is_one_to_one:
                     existing_col.unique = True
                     if fk_col_name not in child_table.unique_columns:
                         child_table.unique_columns.append(fk_col_name)
@@ -216,21 +339,19 @@ def compile_er_model(validated: ValidatedERModel) -> CompiledSchemaPlan:
                 fk_col_name = _unique_column_name(
                     preferred_fk_col, set(col_by_lower.keys())
                 )
-                is_unique = rel.cardinality == "1:1"
-                on_delete = rel.on_delete or "RESTRICT"
                 new_col = CompiledColumn(
                     name=fk_col_name,
                     type=fk_type,
                     primary_key=False,
                     foreign_key=True,
                     nullable=False,
-                    unique=is_unique,
+                    unique=is_one_to_one,
                     references_table=parent_name,
                     references_column=parent_pk_name,
                     on_delete=on_delete,
                 )
                 child_table.columns.append(new_col)
-                if is_unique and fk_col_name not in child_table.unique_columns:
+                if is_one_to_one and fk_col_name not in child_table.unique_columns:
                     child_table.unique_columns.append(fk_col_name)
 
             # Avoid duplicate FK constraints
@@ -248,9 +369,24 @@ def compile_er_model(validated: ValidatedERModel) -> CompiledSchemaPlan:
                         column_name=fk_col_name,
                         references_table=parent_name,
                         references_column=parent_pk_name,
-                        on_delete=rel.on_delete or "RESTRICT",
+                        on_delete=on_delete,
                     )
                 )
+
+            # Preserve explicit user-defined attributes while warning about redundant parent descriptors
+            redundant_names = _redundant_descriptor_names(parent_name)
+            candidate_fk_names = set(_fk_candidate_names(parent_name, parent_pk_name, self_ref))
+            for col in child_table.columns:
+                if col.primary_key or col.foreign_key or col.name == fk_col_name:
+                    continue
+                col_lower = col.name.lower()
+                if col_lower in redundant_names or col_lower in candidate_fk_names:
+                    warn_msg = (
+                        f'Table "{child_name}" already references "{parent_name}" via foreign key '
+                        f'"{fk_col_name}"; attribute "{col.name}" was preserved and may be redundant unless intentionally kept.'
+                    )
+                    if warn_msg not in warnings:
+                        warnings.append(warn_msg)
 
             compiled_relationships.append(
                 CompiledRelationship(
@@ -424,12 +560,13 @@ def compile_er_model(validated: ValidatedERModel) -> CompiledSchemaPlan:
         pk_constraint_q = quote_identifier(f"pk_{table.name}")
         lines.append(f"  CONSTRAINT {pk_constraint_q} PRIMARY KEY ({pk_cols_q})")
 
-        # Unique constraints (skip columns that already constitute the sole PK)
+        # Unique constraints (skip non-FK sole PK columns, always keep 1:1 FK UNIQUE constraints)
         seen_uniques: set[str] = set()
+        fk_col_names = {c.name for c in table.columns if c.foreign_key}
         for u_col in table.unique_columns:
             if u_col in seen_uniques:
                 continue
-            if table.primary_keys == [u_col]:
+            if table.primary_keys == [u_col] and u_col not in fk_col_names:
                 continue
             seen_uniques.add(u_col)
             uq_q = quote_identifier(f"uq_{table.name}_{u_col}")

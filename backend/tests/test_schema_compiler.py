@@ -227,6 +227,23 @@ def test_compile_multiple_relationships_and_reserved_keywords() -> None:
 
 
 def test_preview_endpoint_returns_preview_without_db(client: TestClient) -> None:
+    from app.core.config import Settings
+    from app.core.deps import get_current_user_or_s2s
+    from app.main import app
+    from app.models.db_orm import User
+    from app.services.connection_manager import (
+        ConnectionManager,
+        get_connection_manager,
+        set_connection_manager,
+    )
+
+    fake_user = User(
+        id="00000000-0000-0000-0000-000000000001",
+        full_name="Unit Tester",
+        email="unit@example.com",
+        password_hash="not-used",
+        is_active=True,
+    )
     payload = {
         "project_id": "project_001",
         "target_schema": "generated",
@@ -257,7 +274,18 @@ def test_preview_endpoint_returns_preview_without_db(client: TestClient) -> None
             ],
         },
     }
-    resp = client.post("/api/schema/preview", json=payload)
+    prev_cm = get_connection_manager()
+    offline_cm = ConnectionManager(
+        Settings(database_url="postgresql+psycopg://postgres:postgres@127.0.0.1:59999/offline")
+    )
+    set_connection_manager(offline_cm)
+    app.dependency_overrides[get_current_user_or_s2s] = lambda: fake_user
+    try:
+        resp = client.post("/api/schema/preview", json=payload)
+    finally:
+        app.dependency_overrides.pop(get_current_user_or_s2s, None)
+        set_connection_manager(prev_cm)
+        offline_cm.dispose()
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "preview_ready"
@@ -265,3 +293,280 @@ def test_preview_endpoint_returns_preview_without_db(client: TestClient) -> None
     assert body["preview_id"].startswith("preview_")
     assert len(body["tables"]) == 3
     assert "CREATE TABLE" in body["sql"]
+
+
+def test_compile_professor_department_one_to_one_shared_id_and_unique_fk() -> None:
+    plan = _compile(
+        SchemaPreviewRequest(
+            project_id="p_1to1_id",
+            target_schema="college",
+            er_model=ERModelInput(
+                entities=[
+                    EntityInput(
+                        name="Professor",
+                        attributes=[
+                            AttributeInput(name="id", type="INTEGER", primary_key=True),
+                            AttributeInput(name="prof_name", type="VARCHAR(100)", not_null=True),
+                        ],
+                    ),
+                    EntityInput(
+                        name="Department",
+                        attributes=[
+                            AttributeInput(name="id", type="INTEGER", primary_key=True),
+                            AttributeInput(name="dept_name", type="VARCHAR(100)", unique=True),
+                        ],
+                    ),
+                ],
+                relationships=[
+                    RelationshipInput(
+                        name="heads",
+                        entity_a="Professor",
+                        entity_b="Department",
+                        cardinality="1:1",
+                        fk_side="entity_a",
+                    )
+                ],
+            ),
+        )
+    )
+    table_names = [t.name for t in plan.tables]
+    assert table_names.index("Department") < table_names.index("Professor")
+
+    prof_tbl = next(t for t in plan.tables if t.name == "Professor")
+    assert prof_tbl.primary_keys == ["id"]
+    fk_col = next(c for c in prof_tbl.columns if c.foreign_key)
+    assert fk_col.name == "department_id"
+    assert fk_col.unique is True
+    assert fk_col.references_table == "Department"
+    assert fk_col.references_column == "id"
+    assert "department_id" in prof_tbl.unique_columns
+    assert 'CONSTRAINT "uq_Professor_department_id" UNIQUE ("department_id")' in plan.sql
+    assert (
+        'CONSTRAINT "fk_Professor_department_id" FOREIGN KEY ("department_id") '
+        'REFERENCES "college"."Department" ("id")'
+    ) in plan.sql
+
+
+def test_compile_professor_department_one_to_one_reuses_dept_id_and_adds_unique() -> None:
+    plan = _compile(
+        SchemaPreviewRequest(
+            project_id="p_1to1_reuse",
+            target_schema="college",
+            er_model=ERModelInput(
+                entities=[
+                    EntityInput(
+                        name="Professor",
+                        attributes=[
+                            AttributeInput(name="prof_id", type="SERIAL", primary_key=True),
+                            AttributeInput(name="name", type="VARCHAR(100)", not_null=True),
+                            AttributeInput(name="dept_id", type="INTEGER"),
+                        ],
+                    ),
+                    EntityInput(
+                        name="Department",
+                        attributes=[
+                            AttributeInput(name="dept_id", type="SERIAL", primary_key=True),
+                            AttributeInput(name="dept_name", type="VARCHAR(100)", unique=True),
+                        ],
+                    ),
+                ],
+                relationships=[
+                    RelationshipInput(
+                        name="leads",
+                        entity_a="Professor",
+                        entity_b="Department",
+                        cardinality="1:1",
+                    )
+                ],
+            ),
+        )
+    )
+    prof_tbl = next(t for t in plan.tables if t.name == "Professor")
+    col_names = [c.name for c in prof_tbl.columns]
+    assert col_names.count("dept_id") == 1
+    assert col_names == ["prof_id", "name", "dept_id"]
+    dept_id_col = next(c for c in prof_tbl.columns if c.name == "dept_id")
+    assert dept_id_col.foreign_key is True
+    assert dept_id_col.unique is True
+    assert "dept_id" in prof_tbl.unique_columns
+    assert 'CONSTRAINT "uq_Professor_dept_id" UNIQUE ("dept_id")' in plan.sql
+    assert (
+        'CONSTRAINT "fk_Professor_dept_id" FOREIGN KEY ("dept_id") '
+        'REFERENCES "college"."Department" ("dept_id")'
+    ) in plan.sql
+
+
+def test_compile_one_to_one_shared_domain_pk_still_emits_unique_and_fk() -> None:
+    plan = _compile(
+        SchemaPreviewRequest(
+            project_id="p_1to1_shared_pk",
+            target_schema="hr",
+            er_model=ERModelInput(
+                entities=[
+                    EntityInput(
+                        name="Employee",
+                        attributes=[
+                            AttributeInput(name="emp_id", type="INTEGER", primary_key=True),
+                            AttributeInput(name="name", type="VARCHAR(100)"),
+                        ],
+                    ),
+                    EntityInput(
+                        name="Badge",
+                        attributes=[
+                            AttributeInput(name="emp_id", type="INTEGER", primary_key=True),
+                            AttributeInput(name="badge_code", type="VARCHAR(20)", not_null=True),
+                        ],
+                    ),
+                ],
+                relationships=[
+                    RelationshipInput(
+                        name="assigned_badge",
+                        entity_a="Employee",
+                        entity_b="Badge",
+                        cardinality="1:1",
+                        fk_side="entity_b",
+                    )
+                ],
+            ),
+        )
+    )
+    assert 'CONSTRAINT "pk_Badge" PRIMARY KEY ("emp_id")' in plan.sql
+    assert 'CONSTRAINT "uq_Badge_emp_id" UNIQUE ("emp_id")' in plan.sql
+    assert (
+        'CONSTRAINT "fk_Badge_emp_id" FOREIGN KEY ("emp_id") '
+        'REFERENCES "hr"."Employee" ("emp_id")'
+    ) in plan.sql
+
+
+def test_compile_professor_department_n_to_1_and_m_to_n_and_preserves_user_attributes() -> None:
+    # N:1 Professor -> Department (each Professor belongs to one Department; multiple Professors per Department)
+    n_to_1_plan = _compile(
+        SchemaPreviewRequest(
+            project_id="p_prof_dept_n1",
+            target_schema="college",
+            er_model=ERModelInput(
+                entities=[
+                    EntityInput(
+                        name="Professor",
+                        attributes=[
+                            AttributeInput(name="id", type="SERIAL", primary_key=True),
+                            AttributeInput(name="name", type="VARCHAR(100)", not_null=True),
+                            AttributeInput(name="office_room", type="VARCHAR(30)"),
+                            AttributeInput(name="department", type="VARCHAR(100)"),
+                        ],
+                    ),
+                    EntityInput(
+                        name="Department",
+                        attributes=[
+                            AttributeInput(name="id", type="SERIAL", primary_key=True),
+                            AttributeInput(name="dept_name", type="VARCHAR(100)", unique=True),
+                        ],
+                    ),
+                ],
+                relationships=[
+                    RelationshipInput(
+                        name="belongs_to",
+                        entity_a="Professor",
+                        entity_b="Department",
+                        cardinality="N:1",
+                    )
+                ],
+            ),
+        )
+    )
+    table_names = [t.name for t in n_to_1_plan.tables]
+    assert table_names.index("Department") < table_names.index("Professor")
+
+    prof_tbl = next(t for t in n_to_1_plan.tables if t.name == "Professor")
+    prof_col_names = [c.name for c in prof_tbl.columns]
+    # Explicit user attributes preserved, and FK uses disambiguated department_id (not id_2)
+    assert "office_room" in prof_col_names
+    assert "department" in prof_col_names
+    assert "department_id" in prof_col_names
+    assert "id_2" not in prof_col_names
+    fk_col = next(c for c in prof_tbl.columns if c.name == "department_id")
+    assert fk_col.unique is False
+    assert 'CONSTRAINT "uq_Professor_department_id"' not in n_to_1_plan.sql
+    assert (
+        'CONSTRAINT "fk_Professor_department_id" FOREIGN KEY ("department_id") '
+        'REFERENCES "college"."Department" ("id")'
+    ) in n_to_1_plan.sql
+    assert any("may be redundant" in w and '"department"' in w for w in n_to_1_plan.warnings)
+
+    # M:N Professor <-> Department creates junction table enforcing many-to-many
+    m_to_n_plan = _compile(
+        SchemaPreviewRequest(
+            project_id="p_prof_dept_mn",
+            target_schema="college",
+            er_model=ERModelInput(
+                entities=[
+                    EntityInput(
+                        name="Professor",
+                        attributes=[AttributeInput(name="id", type="INTEGER", primary_key=True)],
+                    ),
+                    EntityInput(
+                        name="Department",
+                        attributes=[AttributeInput(name="id", type="INTEGER", primary_key=True)],
+                    ),
+                ],
+                relationships=[
+                    RelationshipInput(
+                        name="affiliated_with",
+                        entity_a="Professor",
+                        entity_b="Department",
+                        cardinality="M:N",
+                    )
+                ],
+            ),
+        )
+    )
+    junction = next(t for t in m_to_n_plan.tables if t.name == "affiliated_with")
+    assert junction.is_junction is True
+    assert junction.primary_keys == ["professor_id", "department_id"]
+    assert len(junction.foreign_keys) == 2
+
+
+def test_health_endpoint_exposes_non_sensitive_ai_metadata(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    from app.core.config import Settings, get_settings
+    from app.services.connection_manager import (
+        ConnectionManager,
+        get_connection_manager,
+        set_connection_manager,
+    )
+
+    monkeypatch.setenv("AI_PROVIDER", "ollama")
+    monkeypatch.setenv("VISION_MODEL_PROVIDER", "ollama")
+    monkeypatch.setenv("REASONING_MODEL_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_VISION_MODEL", "qwen2.5vl:7b")
+    monkeypatch.setenv("OLLAMA_REASONING_MODEL", "qwen3:8b")
+    monkeypatch.setenv("ORCHESTRATOR_MODE", "direct")
+    get_settings.cache_clear()
+
+    prev_cm = get_connection_manager()
+    offline_cm = ConnectionManager(
+        Settings(database_url="postgresql+psycopg://postgres:postgres@127.0.0.1:59999/offline")
+    )
+    set_connection_manager(offline_cm)
+    try:
+        resp = client.get("/health")
+    finally:
+        set_connection_manager(prev_cm)
+        offline_cm.dispose()
+        get_settings.cache_clear()
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ai"] == {
+        "orchestrator_mode": "direct",
+        "vision_provider": "ollama",
+        "vision_model": "qwen2.5vl:7b",
+        "reasoning_provider": "ollama",
+        "reasoning_model": "qwen3:8b",
+    }
+    serialized = str(body).lower()
+    assert "gemini_api_key" not in serialized
+    assert "database_url" not in serialized
+    assert "11434" not in serialized

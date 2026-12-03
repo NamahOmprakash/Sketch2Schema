@@ -20,6 +20,23 @@ from app.services.sample_generator import _generate_scalar_value
 logger = logging.getLogger("sketch2schema.verifier")
 
 
+def _generate_unique_scalar(
+    table_name: str,
+    col: CompiledColumn,
+    existing_vals: set[Any],
+    probe_offset: int,
+    table_index: int,
+) -> Any:
+    candidate = _generate_scalar_value(table_name, col, probe_offset, table_index)
+    if not (col.unique or col.primary_key):
+        return candidate
+    for step in range(100):
+        trial = _generate_scalar_value(table_name, col, probe_offset + step, table_index)
+        if trial not in existing_vals:
+            return trial
+    return candidate
+
+
 def _build_probe_row(
     table: CompiledTable,
     sample_data: dict[str, list[dict[str, Any]]],
@@ -27,14 +44,14 @@ def _build_probe_row(
 ) -> dict[str, Any] | None:
     """Build a valid probe row referencing existing parent rows (if any)."""
     fk_by_col = {fk.column_name: fk for fk in table.foreign_keys}
+    existing_rows = sample_data.get(table.name, [])
     row: dict[str, Any] = {}
 
     for col in table.columns:
         if col.name in fk_by_col:
             fk = fk_by_col[col.name]
             if fk.references_table == table.name:
-                existing = sample_data.get(table.name, [])
-                row[col.name] = existing[0][fk.references_column] if existing else None
+                row[col.name] = existing_rows[0][fk.references_column] if existing_rows else None
             else:
                 parent_rows = sample_data.get(fk.references_table, [])
                 if not parent_rows:
@@ -42,8 +59,9 @@ def _build_probe_row(
                 # For unique FKs on 1:1, parent_rows[-1] may already be used; caller handles skip
                 row[col.name] = parent_rows[0][fk.references_column]
         else:
-            row[col.name] = _generate_scalar_value(
-                table.name, col, probe_offset, probe_offset
+            existing_vals = {r.get(col.name) for r in existing_rows}
+            row[col.name] = _generate_unique_scalar(
+                table.name, col, existing_vals, probe_offset, probe_offset
             )
     return row
 
@@ -171,8 +189,9 @@ def verify_database(
         # Change unique non-PK columns so any IntegrityError comes specifically from PK collision
         for col in pk_target.columns:
             if col.unique and not col.primary_key:
-                existing_row[col.name] = _generate_scalar_value(
-                    pk_target.name, col, 777, 77
+                existing_vals = {r.get(col.name) for r in sample_data.get(pk_target.name, [])}
+                existing_row[col.name] = _generate_unique_scalar(
+                    pk_target.name, col, existing_vals, 777, 77
                 )
         nested = conn.begin_nested()
         try:

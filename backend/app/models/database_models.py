@@ -82,6 +82,9 @@ class SchemaPreviewResponse(BaseModel):
     tables: list[PreviewTableSummary]
     relationships: list[CompiledRelationship]
     warnings: list[str] = Field(default_factory=list)
+    connection_id: str | None = None
+    target_database: str | None = None
+    sql_sha256: str | None = None
 
 
 class VerificationCheckItem(BaseModel):
@@ -141,6 +144,9 @@ class ExecutionResultResponse(BaseModel):
     executed_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
+    connection_id: str | None = None
+    connection_name: str | None = None
+    target_database: str | None = None
 
 
 class SchemasListResponse(BaseModel):
@@ -149,12 +155,23 @@ class SchemasListResponse(BaseModel):
     schemas: list[str]
 
 
+class AIProviderInfo(BaseModel):
+    """Non-sensitive active AI provider metadata exposed via GET /health."""
+
+    orchestrator_mode: Literal["direct", "n8n"]
+    vision_provider: Literal["gemini", "ollama"]
+    vision_model: str
+    reasoning_provider: Literal["gemini", "ollama"]
+    reasoning_model: str
+
+
 class HealthResponse(BaseModel):
     """Response for GET /health."""
 
     status: Literal["ok", "degraded"]
     service: str
     database: Literal["connected", "unavailable"]
+    ai: AIProviderInfo | None = None
 
 
 class ConnectionTestResponse(BaseModel):
