@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { AIModelModal, DEFAULT_SERVER_AI_CONFIG } from './components/AIModelModal';
 import { AuthModal } from './components/AuthModal';
 import { ConnectionsDrawer } from './components/ConnectionsDrawer';
 import { ErrorView } from './components/ErrorView';
@@ -23,6 +24,8 @@ import * as saasApi from './services/saasApi';
 import type { DatabaseConnectionSummary, ERModelPayload, ProjectDetailData } from './types/saas';
 import type {
   AgentStepLog,
+  AIConfigMode,
+  AIModelConfig,
   CompletedResponse,
   ErrorResponse,
   NeedsApprovalResponse,
@@ -41,10 +44,36 @@ type WorkflowViewState =
   | { kind: 'completed'; data: CompletedResponse }
   | { kind: 'error'; data: ErrorResponse };
 
+const AI_SESSION_STORAGE_KEY = 'sketch2schema_ai_config';
+
+function loadInitialAIConfig(): AIModelConfig {
+  try {
+    const raw = sessionStorage.getItem(AI_SESSION_STORAGE_KEY);
+    if (raw) {
+      return { ...DEFAULT_SERVER_AI_CONFIG, ...(JSON.parse(raw) as Partial<AIModelConfig>) };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_SERVER_AI_CONFIG;
+}
+
 export default function App() {
   const isLiveBackend = !isUsingMocks();
   const { user, loading: authLoading } = useAuth();
-  const { aiInfo } = useAIProviderInfo();
+  const { aiInfo, health } = useAIProviderInfo();
+  const [aiConfig, setAiConfig] = useState<AIModelConfig>(loadInitialAIConfig);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiModalPrompt, setAiModalPrompt] = useState<string | null>(null);
+  const [aiModalPreferredTab, setAiModalPreferredTab] = useState<AIConfigMode | null>(null);
+  const [pendingAnalyzeAfterAI, setPendingAnalyzeAfterAI] = useState(false);
+
+  const needsUserAiKey = Boolean(
+    isLiveBackend &&
+      health &&
+      health.ai_key_configured === false &&
+      aiConfig.mode === 'server',
+  );
 
   // Step 1 form state
   const [mode, setMode] = useState<WorkflowMode>('create');
@@ -162,7 +191,9 @@ export default function App() {
       kind: 'progress',
       stage: 'extracting',
       phaseLabel:
-        isLiveBackend && aiInfo
+        aiConfig.mode !== 'server'
+          ? `Analyzing ER Diagram (${aiConfig.vision_model})`
+          : isLiveBackend && aiInfo
           ? `Analyzing ER Diagram (${aiInfo.vision_model})`
           : 'Analyzing ER Diagram',
     });
@@ -180,6 +211,7 @@ export default function App() {
           create_db_user: createDbUser || undefined,
           db_username: createDbUser ? dbUsername.trim() || undefined : undefined,
           db_password: createDbUser ? dbPassword || undefined : undefined,
+          ai_config: aiConfig,
         },
         ({ stage, log }) => {
           setView((prev) =>
@@ -214,6 +246,7 @@ export default function App() {
       });
     }
   }, [
+    aiConfig,
     aiInfo,
     createDbUser,
     dbConnectionUrl,
@@ -230,6 +263,15 @@ export default function App() {
 
   const handleAnalyze = async () => {
     if (!file) return;
+    if (needsUserAiKey) {
+      setPendingAnalyzeAfterAI(true);
+      setAiModalPreferredTab('byok');
+      setAiModalPrompt(
+        'No server AI key is configured. Add your own Gemini / Claude / OpenAI key (BYOK) or connect your local Ollama endpoint to continue.',
+      );
+      setAiModalOpen(true);
+      return;
+    }
     if (
       isLiveBackend &&
       aiInfo.orchestrator_mode === 'direct' &&
@@ -251,6 +293,13 @@ export default function App() {
     }
   }, [pendingAnalyzeAfterAuth, user, runAnalyze]);
 
+  useEffect(() => {
+    if (pendingAnalyzeAfterAI && !needsUserAiKey && !aiModalOpen) {
+      setPendingAnalyzeAfterAI(false);
+      void handleAnalyze();
+    }
+  }, [pendingAnalyzeAfterAI, needsUserAiKey, aiModalOpen]);
+
   const handleSubmitClarifications = async (answers: Record<string, string>) => {
     if (view.kind !== 'clarification') return;
     const { job_id, resume_url } = view.data;
@@ -265,7 +314,7 @@ export default function App() {
     try {
       const response = await resumeWorkflow(
         resume_url,
-        { job_id, answers },
+        { job_id, answers, ai_config: aiConfig },
         ({ stage, log }) => {
           setView((prev) =>
             prev.kind === 'progress' ? { ...prev, stage } : prev,
@@ -403,6 +452,8 @@ export default function App() {
         isLiveBackend={isLiveBackend}
         user={user}
         aiInfo={aiInfo}
+        aiConfig={aiConfig}
+        onOpenAIModal={() => setAiModalOpen(true)}
         onOpenAuth={() => {
           setAuthModalReason(null);
           setAuthModalOpen(true);
@@ -437,6 +488,18 @@ export default function App() {
             selectedConnectionId={selectedConnectionId}
             onSelectConnectionId={setSelectedConnectionId}
             onOpenConnections={() => setConnectionsOpen(true)}
+            aiConfig={aiConfig}
+            needsUserAiKey={needsUserAiKey}
+            serverAiLabel={
+              isLiveBackend
+                ? `${aiInfo.vision_provider} · ${aiInfo.vision_model}`
+                : 'Mock Demo (click to set Local Qwen / BYOK)'
+            }
+            onOpenAIModal={() => {
+              setAiModalPrompt(null);
+              setAiModalPreferredTab(null);
+              setAiModalOpen(true);
+            }}
             onSubmit={handleAnalyze}
           />
         )}
@@ -516,6 +579,41 @@ export default function App() {
         open={historyOpen}
         onOpenProject={handleOpenHistoryProject}
         onClose={() => setHistoryOpen(false)}
+      />
+
+      <AIModelModal
+        open={aiModalOpen}
+        config={aiConfig}
+        serverAiInfo={aiInfo}
+        serverKeyConfigured={health?.ai_key_configured ?? true}
+        isLiveBackend={isLiveBackend}
+        promptReason={aiModalPrompt}
+        preferredTab={aiModalPreferredTab}
+        onSave={(nextConfig) => {
+          setAiConfig(nextConfig);
+          setAiModalPrompt(null);
+          setAiModalPreferredTab(null);
+          try {
+            if (nextConfig.persist_in_session) {
+              sessionStorage.setItem(AI_SESSION_STORAGE_KEY, JSON.stringify(nextConfig));
+            } else {
+              const sanitized: AIModelConfig = {
+                ...nextConfig,
+                api_key: '',
+                reasoning_api_key: '',
+              };
+              sessionStorage.setItem(AI_SESSION_STORAGE_KEY, JSON.stringify(sanitized));
+            }
+          } catch {
+            // Ignore storage errors
+          }
+        }}
+        onClose={() => {
+          setAiModalOpen(false);
+          setAiModalPrompt(null);
+          setAiModalPreferredTab(null);
+          setPendingAnalyzeAfterAI(false);
+        }}
       />
     </div>
   );

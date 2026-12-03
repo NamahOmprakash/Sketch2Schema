@@ -23,6 +23,7 @@ from app.models.project_models import (
     ProjectUpdateRequest,
     SqlPreviewSummary,
 )
+from app.services.ai_service import AIRuntimeOverride
 from app.services.project_service import (
     analyze_project_diagram,
     approve_project_sql,
@@ -118,10 +119,16 @@ async def analyze_diagram(
     mode: str | None = Form(default=None),
     target_schema: str | None = Form(default=None),
     connection_id: str | None = Form(default=None),
+    ai_config: str | None = Form(default=None),
     current_user: User = Depends(get_current_user_or_s2s),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> ProjectDetailResponse:
+    parsed_ai_override = (
+        AIRuntimeOverride.model_validate_json(ai_config)
+        if ai_config and ai_config.strip()
+        else None
+    )
     return await analyze_project_diagram(
         db,
         user=current_user,
@@ -130,6 +137,7 @@ async def analyze_diagram(
         mode=mode,
         target_schema=target_schema,
         connection_id=connection_id,
+        ai_override=parsed_ai_override,
         ip_address=get_client_ip(request),
         settings=settings,
     )
@@ -149,6 +157,7 @@ def submit_clarifications(
         user=current_user,
         project_id=project_id,
         answers=payload.answers,
+        ai_override=payload.ai_config,
         ip_address=get_client_ip(request),
         settings=settings,
     )

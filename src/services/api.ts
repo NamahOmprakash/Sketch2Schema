@@ -6,6 +6,7 @@ import type {
 } from '../types/saas';
 import type {
   AgentStepLog,
+  AIModelConfig,
   ClarificationQuestion,
   CompletedResponse,
   ErSummary,
@@ -30,13 +31,19 @@ const N8N_WEBHOOK_URL =
   import.meta.env.VITE_N8N_WEBHOOK_URL || 'http://localhost:5678/webhook/sketch2schema';
 
 function resolveApiBase(): string {
-  const raw = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/+$/, '');
-  if (typeof window === 'undefined') return raw;
+  const configured = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (typeof window === 'undefined') {
+    return configured || 'http://localhost:8000';
+  }
+  const pageHost = window.location.hostname;
+  const isLocalHost = pageHost === 'localhost' || pageHost === '127.0.0.1';
+  if (!configured) {
+    return isLocalHost ? `http://${pageHost}:8000` : '';
+  }
   try {
-    const parsed = new URL(raw);
-    const pageHost = window.location.hostname;
+    const parsed = new URL(configured);
     if (
-      (pageHost === 'localhost' || pageHost === '127.0.0.1') &&
+      isLocalHost &&
       (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
       parsed.hostname !== pageHost
     ) {
@@ -44,9 +51,9 @@ function resolveApiBase(): string {
       return parsed.toString().replace(/\/+$/, '');
     }
   } catch {
-    // Keep raw
+    // Keep configured
   }
-  return raw;
+  return configured;
 }
 
 const API_BASE_URL = resolveApiBase();
@@ -216,6 +223,58 @@ function handleDirectApiError(err: unknown, logs: AgentStepLog[]): ErrorResponse
   };
 }
 
+export function buildAIRuntimeOverride(
+  config?: AIModelConfig | null,
+): Record<string, unknown> | null {
+  if (!config || config.mode === 'server') {
+    return null;
+  }
+  const out: Record<string, unknown> = {
+    vision_provider: config.vision_provider,
+    vision_model: config.vision_model.trim(),
+    reasoning_provider: config.reasoning_provider,
+    reasoning_model: config.reasoning_model.trim(),
+  };
+  if (config.ollama_base_url?.trim()) {
+    out.ollama_base_url = config.ollama_base_url.trim();
+  }
+  if (config.openai_base_url?.trim()) {
+    out.openai_base_url = config.openai_base_url.trim();
+  }
+  if (config.api_key?.trim()) {
+    out.api_key = config.api_key.trim();
+  }
+  if (config.reasoning_api_key?.trim()) {
+    out.reasoning_api_key = config.reasoning_api_key.trim();
+  }
+  return out;
+}
+
+export async function testAIConfiguration(
+  config: AIModelConfig,
+): Promise<saasApi.AITestResult> {
+  if (USE_MOCKS) {
+    return {
+      status: 'connected',
+      provider: config.mode === 'server' ? 'gemini' : config.vision_provider,
+      vision_model: config.vision_model,
+      reasoning_model: config.reasoning_model,
+      available_models:
+        config.vision_provider === 'ollama'
+          ? ['qwen2.5vl:7b', 'qwen3:8b']
+          : [],
+      missing_models: [],
+      latency_ms: 42,
+      message:
+        config.mode === 'local_ollama'
+          ? `Mock check: Ollama preset ready (${config.vision_model} + ${config.reasoning_model}). Switch VITE_USE_MOCKS=false for live local inference.`
+          : `Mock check: ${config.vision_provider} (${config.vision_model}) configured. Switch VITE_USE_MOCKS=false for live API calls.`,
+    };
+  }
+  const override = buildAIRuntimeOverride(config) ?? {};
+  return saasApi.testAIConnection(override);
+}
+
 export async function listSchemas(connectionId?: string): Promise<SchemasResponse> {
   if (USE_MOCKS) {
     return mockListSchemas();
@@ -339,10 +398,20 @@ export async function analyzeDiagram(
       notes: request.notes?.trim() || undefined,
     });
 
+    const aiOverride = buildAIRuntimeOverride(request.ai_config);
+    const activeVisionTool =
+      request.ai_config && request.ai_config.mode !== 'server'
+        ? `${request.ai_config.vision_provider}_vision`
+        : visionTool;
+    const activeVisionLabel =
+      request.ai_config && request.ai_config.mode !== 'server'
+        ? `Analyzing ER Diagram with ${request.ai_config.vision_provider} (${request.ai_config.vision_model})`
+        : saasApi.formatVisionPhaseLabel(health?.ai);
+
     const extractLog = makeLog(
       'Vision Extraction',
-      visionTool,
-      `Running ${saasApi.formatVisionPhaseLabel(health?.ai)}...`,
+      activeVisionTool,
+      `Running ${activeVisionLabel}...`,
     );
     logs.push(extractLog);
     onProgress?.({ stage: 'extracting', log: extractLog });
@@ -352,9 +421,10 @@ export async function analyzeDiagram(
       mode: request.mode,
       target_schema: schemaName,
       connection_id: resolvedConnectionId ?? null,
+      ai_config: aiOverride,
     });
 
-    const aiLogs = mapStringLogs(detail.er_model_state?.logs ?? [], visionTool);
+    const aiLogs = mapStringLogs(detail.er_model_state?.logs ?? [], activeVisionTool);
     const mergedLogs = [...logs, ...aiLogs];
 
     if (detail.er_model_state && detail.er_model_state.pending_questions.length > 0) {
@@ -417,6 +487,7 @@ export async function resumeWorkflow(
   if (clarifyMatch) {
     const projectId = decodeURIComponent(clarifyMatch[1]);
     const answers = (payload.answers as Record<string, string>) ?? {};
+    const aiOverride = buildAIRuntimeOverride(payload.ai_config as AIModelConfig | undefined);
     const logs: AgentStepLog[] = [
       makeLog(
         'Clarification Applied',
@@ -427,7 +498,11 @@ export async function resumeWorkflow(
     onProgress?.({ stage: 'compiling', log: logs[0] });
 
     try {
-      const detail = await saasApi.submitProjectClarifications(projectId, answers);
+      const detail = await saasApi.submitProjectClarifications(
+        projectId,
+        answers,
+        aiOverride,
+      );
       const aiLogs = mapStringLogs(detail.er_model_state?.logs ?? [], 'er_reasoning');
       const mergedLogs = [...logs, ...aiLogs];
 

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import logging
 import re
+import time
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -17,6 +20,31 @@ from app.utils.error_handler import AppError
 logger = logging.getLogger("sketch2schema.ai")
 
 VALID_CARDINALITIES = {"1:1", "1:N", "N:1", "M:N"}
+AIProviderChoice = Literal["gemini", "anthropic", "openai", "ollama"]
+
+
+class AIRuntimeOverride(BaseModel):
+    """Per-request in-memory AI engine & BYOK override (never persisted or logged)."""
+
+    vision_provider: AIProviderChoice | None = None
+    vision_model: str | None = Field(default=None, max_length=160)
+    reasoning_provider: AIProviderChoice | None = None
+    reasoning_model: str | None = Field(default=None, max_length=160)
+    ollama_base_url: str | None = Field(default=None, max_length=300)
+    openai_base_url: str | None = Field(default=None, max_length=300)
+    api_key: str | None = Field(default=None, max_length=512)
+    reasoning_api_key: str | None = Field(default=None, max_length=512)
+
+
+class AITestResponse(BaseModel):
+    status: Literal["connected", "failed"]
+    provider: str
+    vision_model: str
+    reasoning_model: str
+    available_models: list[str] = Field(default_factory=list)
+    missing_models: list[str] = Field(default_factory=list)
+    latency_ms: int | None = None
+    message: str
 
 VISION_SYSTEM_PROMPT = """You inspect ONLY the attached Entity-Relationship (ER) diagram image and extract a faithful, complete structured JSON representation.
 
@@ -249,14 +277,55 @@ def normalize_er_payload(raw_data: dict[str, Any]) -> tuple[ERModelInput, float,
     return ERModelInput(entities=entities, relationships=relationships), confidence, ambiguities
 
 
+def _validate_ai_endpoint_url(raw_url: str, *, settings: Settings) -> str:
+    cleaned = raw_url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise AppError(
+            error_code="INVALID_AI_ENDPOINT",
+            message="AI endpoint URL must use http:// or https:// with a valid hostname.",
+            status_code=400,
+        )
+    host = parsed.hostname.lower()
+    if host == "169.254.169.254" or host.endswith(".internal.cloudapp.net"):
+        raise AppError(
+            error_code="AI_ENDPOINT_BLOCKED",
+            message="Cloud metadata addresses are not allowed for AI endpoints.",
+            status_code=403,
+        )
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_multicast:
+            raise AppError(
+                error_code="AI_ENDPOINT_BLOCKED",
+                message="Link-local or multicast addresses are not allowed for AI endpoints.",
+                status_code=403,
+            )
+        if settings.is_production and not settings.allow_private_db_hosts and (ip.is_private or ip.is_loopback):
+            raise AppError(
+                error_code="AI_ENDPOINT_BLOCKED",
+                message="Private AI endpoint hosts are disabled in production.",
+                status_code=403,
+            )
+    except ValueError:
+        if settings.is_production and not settings.allow_private_db_hosts and host in {"localhost", "host.docker.internal"}:
+            raise AppError(
+                error_code="AI_ENDPOINT_BLOCKED",
+                message="Localhost AI endpoint hosts are disabled in production.",
+                status_code=403,
+            )
+    return cleaned
+
+
 def _call_gemini_generate_content(
     *,
     model: str,
     parts: list[dict[str, Any]],
     system_instruction: str,
     settings: Settings,
+    api_key_override: str | None = None,
 ) -> dict[str, Any]:
-    api_key = settings.gemini_api_key.strip()
+    api_key = (api_key_override or settings.gemini_api_key).strip()
     if not api_key:
         raise AppError(
             error_code="GEMINI_API_KEY_MISSING",
@@ -369,8 +438,13 @@ def _call_ollama_chat(
     prompt_text: str,
     image_b64: str | None,
     settings: Settings,
+    base_url_override: str | None = None,
 ) -> dict[str, Any]:
-    url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
+    base_url = _validate_ai_endpoint_url(
+        base_url_override or settings.ollama_base_url,
+        settings=settings,
+    )
+    url = f"{base_url}/api/chat"
     message: dict[str, Any] = {"role": "user", "content": prompt_text}
     if image_b64:
         message["images"] = [image_b64]
@@ -384,6 +458,7 @@ def _call_ollama_chat(
     }
     if "qwen3" in model.lower():
         payload["think"] = False
+    last_err = "Local Ollama AI model failed to produce valid ER JSON."
     for attempt in range(2):
         try:
             with httpx.Client(timeout=settings.ollama_timeout_seconds) as client:
@@ -394,11 +469,223 @@ def _call_ollama_chat(
             parsed = json.loads(_strip_json_fences(content))
             if isinstance(parsed, dict):
                 return parsed
+        except httpx.ConnectError:
+            last_err = f"Cannot reach Ollama at {base_url}. Ensure Ollama is running locally."
+            logger.warning("Ollama connect error on attempt %d", attempt + 1)
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            detail = exc.response.text[:160].strip()
+            last_err = f"Ollama returned HTTP {status_code}: {detail or 'model error'}"
+            logger.warning("Ollama HTTP %d on attempt %d", status_code, attempt + 1)
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             logger.warning("Ollama call failed on attempt %d: %s", attempt + 1, type(exc).__name__)
     raise AppError(
         error_code="AI_EXTRACTION_FAILED",
-        message="Local Ollama AI model failed to produce valid ER JSON.",
+        message=last_err,
+        status_code=502,
+    )
+
+
+def _call_anthropic_messages(
+    *,
+    model: str,
+    prompt_text: str,
+    system_instruction: str,
+    image_b64: str | None,
+    mime_type: str,
+    api_key: str | None,
+    settings: Settings,
+) -> dict[str, Any]:
+    cleaned_key = (api_key or "").strip()
+    if not cleaned_key:
+        raise AppError(
+            error_code="BYOK_API_KEY_MISSING",
+            message="Anthropic Claude API key is required for BYOK Claude mode.",
+            status_code=400,
+        )
+    active_model = model.strip() or "claude-sonnet-4-5"
+    content: list[dict[str, Any]] = []
+    if image_b64:
+        content.append(
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime_type,
+                    "data": image_b64,
+                },
+            }
+        )
+    content.append({"type": "text", "text": prompt_text})
+
+    payload = {
+        "model": active_model,
+        "max_tokens": 4096,
+        "temperature": 0.1,
+        "system": system_instruction,
+        "messages": [{"role": "user", "content": content}],
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "x-api-key": cleaned_key,
+        "anthropic-version": "2023-06-01",
+    }
+    try:
+        with httpx.Client(timeout=settings.gemini_timeout_seconds) as client:
+            resp = client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
+    except httpx.TimeoutException as exc:
+        raise AppError(
+            error_code="AI_EXTRACTION_FAILED",
+            message=f"Anthropic Claude request timed out ({exc}).",
+            status_code=502,
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise AppError(
+            error_code="AI_EXTRACTION_FAILED",
+            message=f"Anthropic Claude transport error ({type(exc).__name__}).",
+            status_code=502,
+        ) from exc
+
+    if resp.status_code in {401, 403}:
+        raise AppError(
+            error_code="BYOK_API_KEY_INVALID",
+            message=f"Anthropic API key was rejected (HTTP {resp.status_code}).",
+            status_code=502,
+        )
+    if resp.status_code >= 400:
+        err_msg = ""
+        try:
+            err_msg = str(resp.json().get("error", {}).get("message", "")).strip()
+        except Exception:
+            err_msg = ""
+        raise AppError(
+            error_code="AI_EXTRACTION_FAILED",
+            message=f"Anthropic Claude returned HTTP {resp.status_code}" + (f": {err_msg[:200]}" if err_msg else ""),
+            status_code=502,
+        )
+
+    try:
+        blocks = resp.json().get("content") or []
+        text_out = "".join(
+            str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+        )
+        parsed = json.loads(_strip_json_fences(text_out))
+        if isinstance(parsed, dict):
+            return parsed
+    except (ValueError, KeyError, TypeError) as exc:
+        raise AppError(
+            error_code="AI_EXTRACTION_FAILED",
+            message=f"Anthropic Claude returned invalid JSON ({type(exc).__name__}).",
+            status_code=502,
+        ) from exc
+
+    raise AppError(
+        error_code="AI_EXTRACTION_FAILED",
+        message="Anthropic Claude did not return a structured JSON object.",
+        status_code=502,
+    )
+
+
+def _call_openai_compatible_chat(
+    *,
+    model: str,
+    prompt_text: str,
+    system_instruction: str,
+    image_b64: str | None,
+    mime_type: str,
+    api_key: str | None,
+    base_url: str | None,
+    settings: Settings,
+) -> dict[str, Any]:
+    cleaned_key = (api_key or "").strip()
+    if not cleaned_key:
+        raise AppError(
+            error_code="BYOK_API_KEY_MISSING",
+            message="OpenAI / compatible API key is required for BYOK OpenAI mode.",
+            status_code=400,
+        )
+    resolved_base = _validate_ai_endpoint_url(
+        base_url or "https://api.openai.com/v1",
+        settings=settings,
+    )
+    endpoint = resolved_base if resolved_base.endswith("/chat/completions") else f"{resolved_base}/chat/completions"
+    active_model = model.strip() or "gpt-4.1-mini"
+
+    user_content: Any
+    if image_b64:
+        user_content = [
+            {"type": "text", "text": prompt_text},
+            {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}},
+        ]
+    else:
+        user_content = prompt_text
+
+    payload = {
+        "model": active_model,
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": user_content},
+        ],
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {cleaned_key}",
+    }
+
+    try:
+        with httpx.Client(timeout=settings.gemini_timeout_seconds) as client:
+            resp = client.post(endpoint, headers=headers, json=payload)
+            if resp.status_code == 400 and "response_format" in resp.text.lower():
+                payload.pop("response_format", None)
+                resp = client.post(endpoint, headers=headers, json=payload)
+    except httpx.TimeoutException as exc:
+        raise AppError(
+            error_code="AI_EXTRACTION_FAILED",
+            message=f"OpenAI-compatible request timed out ({exc}).",
+            status_code=502,
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise AppError(
+            error_code="AI_EXTRACTION_FAILED",
+            message=f"OpenAI-compatible transport error ({type(exc).__name__}).",
+            status_code=502,
+        ) from exc
+
+    if resp.status_code in {401, 403}:
+        raise AppError(
+            error_code="BYOK_API_KEY_INVALID",
+            message=f"API key was rejected by provider (HTTP {resp.status_code}).",
+            status_code=502,
+        )
+    if resp.status_code >= 400:
+        err_msg = ""
+        try:
+            err_msg = str(resp.json().get("error", {}).get("message", "")).strip()
+        except Exception:
+            err_msg = ""
+        raise AppError(
+            error_code="AI_EXTRACTION_FAILED",
+            message=f"OpenAI-compatible endpoint returned HTTP {resp.status_code}" + (f": {err_msg[:200]}" if err_msg else ""),
+            status_code=502,
+        )
+
+    try:
+        content = resp.json()["choices"][0]["message"]["content"]
+        parsed = json.loads(_strip_json_fences(str(content)))
+        if isinstance(parsed, dict):
+            return parsed
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise AppError(
+            error_code="AI_EXTRACTION_FAILED",
+            message=f"Provider returned invalid JSON ({type(exc).__name__}).",
+            status_code=502,
+        ) from exc
+
+    raise AppError(
+        error_code="AI_EXTRACTION_FAILED",
+        message="Provider did not return a structured JSON object.",
         status_code=502,
     )
 
@@ -576,44 +863,124 @@ def _merge_preserved_er_model(
     return ERModelInput(entities=merged_entities, relationships=merged_rels)
 
 
+def _resolve_provider_and_model(
+    *,
+    role: Literal["vision", "reasoning"],
+    settings: Settings,
+    ai_override: AIRuntimeOverride | None,
+) -> tuple[str, str]:
+    if role == "vision":
+        provider = (
+            ai_override.vision_provider
+            if ai_override and ai_override.vision_provider
+            else settings.effective_vision_provider
+        )
+        if ai_override and ai_override.vision_model and ai_override.vision_model.strip():
+            return provider, ai_override.vision_model.strip()
+        defaults = {
+            "gemini": settings.gemini_vision_model,
+            "ollama": settings.ollama_vision_model,
+            "anthropic": "claude-sonnet-4-5",
+            "openai": "gpt-4.1-mini",
+        }
+        return provider, defaults.get(provider, settings.gemini_vision_model)
+
+    provider = (
+        ai_override.reasoning_provider
+        if ai_override and ai_override.reasoning_provider
+        else (
+            ai_override.vision_provider
+            if ai_override and ai_override.vision_provider
+            else settings.effective_reasoning_provider
+        )
+    )
+    if ai_override and ai_override.reasoning_model and ai_override.reasoning_model.strip():
+        return provider, ai_override.reasoning_model.strip()
+    defaults = {
+        "gemini": settings.gemini_reasoning_model,
+        "ollama": settings.ollama_reasoning_model,
+        "anthropic": "claude-sonnet-4-5",
+        "openai": "gpt-4.1-mini",
+    }
+    return provider, defaults.get(provider, settings.gemini_reasoning_model)
+
+
 def _run_reasoning_stage(
     *,
     er_model: ERModelInput,
     raw_ambiguities: list[str],
     clarification_history: list[ClarificationHistoryItem],
     settings: Settings,
+    ai_override: AIRuntimeOverride | None = None,
 ) -> tuple[ERModelInput, list[str], list[ClarificationQuestion], list[str], str]:
     """
-    Execute the ER reasoning audit using the configured reasoning provider
-    (Google Gemini by default, or Ollama), preserving all valid entities/relationships
-    and suppressing previously answered clarifications.
+    Execute the ER reasoning audit using the configured or BYOK reasoning provider
+    (Google Gemini, Anthropic Claude, OpenAI/compatible, or local Ollama), preserving
+    all valid entities/relationships and suppressing previously answered clarifications.
     """
-    provider = settings.effective_reasoning_provider
+    provider, model_name = _resolve_provider_and_model(
+        role="reasoning", settings=settings, ai_override=ai_override
+    )
     logs: list[str] = []
     reasoning_context = {
         "er_model": er_model.model_dump(),
         "ambiguities": raw_ambiguities,
         "clarification_history": [c.model_dump() for c in clarification_history],
     }
+    prompt_json = json.dumps(reasoning_context, indent=2)
+    reasoning_key = (
+        (ai_override.reasoning_api_key or ai_override.api_key)
+        if ai_override
+        else None
+    )
 
     if provider == "gemini":
-        model_name = settings.gemini_reasoning_model
         logs.append(f"Running ER reasoning audit with Google Gemini ({model_name}).")
+        effective_settings = (
+            settings.model_copy(update={"gemini_api_key": reasoning_key.strip()})
+            if reasoning_key and reasoning_key.strip()
+            else settings
+        )
         raw_reasoning = _call_gemini_generate_content(
             model=model_name,
-            parts=[{"text": json.dumps(reasoning_context, indent=2)}],
+            parts=[{"text": prompt_json}],
             system_instruction=REASONING_SYSTEM_PROMPT,
-            settings=settings,
+            settings=effective_settings,
         )
         provider_tag = f"gemini:{model_name}"
+    elif provider == "anthropic":
+        logs.append(f"Running ER reasoning audit with Anthropic Claude ({model_name}).")
+        raw_reasoning = _call_anthropic_messages(
+            model=model_name,
+            prompt_text=prompt_json,
+            system_instruction=REASONING_SYSTEM_PROMPT,
+            image_b64=None,
+            mime_type="image/png",
+            api_key=reasoning_key,
+            settings=settings,
+        )
+        provider_tag = f"anthropic:{model_name}"
+    elif provider == "openai":
+        logs.append(f"Running ER reasoning audit with OpenAI-compatible ({model_name}).")
+        raw_reasoning = _call_openai_compatible_chat(
+            model=model_name,
+            prompt_text=prompt_json,
+            system_instruction=REASONING_SYSTEM_PROMPT,
+            image_b64=None,
+            mime_type="image/png",
+            api_key=reasoning_key,
+            base_url=ai_override.openai_base_url if ai_override else None,
+            settings=settings,
+        )
+        provider_tag = f"openai:{model_name}"
     else:
-        model_name = settings.ollama_reasoning_model
         logs.append(f"Running ER reasoning audit with local Ollama ({model_name}).")
         raw_reasoning = _call_ollama_chat(
             model=model_name,
-            prompt_text=f"{REASONING_SYSTEM_PROMPT}\n\n{json.dumps(reasoning_context, indent=2)}",
+            prompt_text=f"{REASONING_SYSTEM_PROMPT}\n\n{prompt_json}",
             image_b64=None,
             settings=settings,
+            base_url_override=ai_override.ollama_base_url if ai_override else None,
         )
         provider_tag = f"ollama:{model_name}"
 
@@ -665,19 +1032,28 @@ def extract_er_from_diagram(
     image_bytes: bytes,
     mime_type: str,
     settings: Settings | None = None,
+    ai_override: AIRuntimeOverride | None = None,
 ) -> AIAnalysisResult:
     """
-    Run direct-mode Vision + Reasoning extraction pipeline using Google Gemini (default)
-    or Ollama. Receives ONLY image data and generic prompts — never database credentials.
+    Run direct-mode Vision + Reasoning extraction pipeline using Google Gemini,
+    Anthropic Claude, OpenAI-compatible, or local Ollama. Receives ONLY image data
+    and generic prompts — never database credentials.
     """
     cfg = settings or get_settings()
-    vision_provider = cfg.effective_vision_provider
+    vision_provider, model_name = _resolve_provider_and_model(
+        role="vision", settings=cfg, ai_override=ai_override
+    )
     logs: list[str] = []
+    vision_key = ai_override.api_key if ai_override else None
 
     image_b64 = base64.b64encode(image_bytes).decode("ascii")
     if vision_provider == "gemini":
-        model_name = cfg.gemini_vision_model
         logs.append(f"Running vision extraction with Google Gemini ({model_name}).")
+        effective_cfg = (
+            cfg.model_copy(update={"gemini_api_key": vision_key.strip()})
+            if vision_key and vision_key.strip()
+            else cfg
+        )
         raw_json = _call_gemini_generate_content(
             model=model_name,
             parts=[
@@ -685,17 +1061,42 @@ def extract_er_from_diagram(
                 {"inline_data": {"mime_type": mime_type, "data": image_b64}},
             ],
             system_instruction=VISION_SYSTEM_PROMPT,
-            settings=cfg,
+            settings=effective_cfg,
         )
         source_provider = f"gemini:{model_name}"
+    elif vision_provider == "anthropic":
+        logs.append(f"Running vision extraction with Anthropic Claude ({model_name}).")
+        raw_json = _call_anthropic_messages(
+            model=model_name,
+            prompt_text="Inspect ONLY this ER diagram image and return the JSON structure.",
+            system_instruction=VISION_SYSTEM_PROMPT,
+            image_b64=image_b64,
+            mime_type=mime_type,
+            api_key=vision_key,
+            settings=cfg,
+        )
+        source_provider = f"anthropic:{model_name}"
+    elif vision_provider == "openai":
+        logs.append(f"Running vision extraction with OpenAI-compatible ({model_name}).")
+        raw_json = _call_openai_compatible_chat(
+            model=model_name,
+            prompt_text="Inspect ONLY this ER diagram image and return the JSON structure.",
+            system_instruction=VISION_SYSTEM_PROMPT,
+            image_b64=image_b64,
+            mime_type=mime_type,
+            api_key=vision_key,
+            base_url=ai_override.openai_base_url if ai_override else None,
+            settings=cfg,
+        )
+        source_provider = f"openai:{model_name}"
     else:
-        model_name = cfg.ollama_vision_model
         logs.append(f"Running vision extraction with local Ollama ({model_name}).")
         raw_json = _call_ollama_chat(
             model=model_name,
             prompt_text=f"{VISION_SYSTEM_PROMPT}\n\nInspect the attached image carefully.",
             image_b64=image_b64,
             settings=cfg,
+            base_url_override=ai_override.ollama_base_url if ai_override else None,
         )
         source_provider = f"ollama:{model_name}"
 
@@ -717,6 +1118,7 @@ def extract_er_from_diagram(
             raw_ambiguities=ambiguities,
             clarification_history=[],
             settings=cfg,
+            ai_override=ai_override,
         )
         er_model = audited_model
         ambiguities = combined_ambiguities
@@ -728,6 +1130,8 @@ def extract_er_from_diagram(
             "GEMINI_API_KEY_MISSING",
             "GEMINI_API_KEY_INVALID",
             "GEMINI_MODEL_NOT_FOUND",
+            "BYOK_API_KEY_MISSING",
+            "BYOK_API_KEY_INVALID",
         }:
             raise
         logs.append(f"Reasoning LLM fallback triggered ({exc.error_code}); using deterministic ER validator.")
@@ -760,6 +1164,7 @@ def process_clarification_round(
     raw_ambiguities: list[str],
     source_provider: str,
     settings: Settings | None = None,
+    ai_override: AIRuntimeOverride | None = None,
 ) -> AIAnalysisResult:
     """Apply clarification answers, run reasoning audit when configured, and cap at 3 rounds."""
     round_num = max((item.round_number for item in clarification_history), default=0) + 1
@@ -783,9 +1188,19 @@ def process_clarification_round(
     warnings: list[str] = []
 
     cfg = settings
-    if cfg is not None and (
-        cfg.effective_reasoning_provider != "gemini" or bool(cfg.gemini_api_key.strip())
-    ):
+    if cfg is not None:
+        r_provider, _ = _resolve_provider_and_model(
+            role="reasoning", settings=cfg, ai_override=ai_override
+        )
+        has_key = (
+            r_provider != "gemini"
+            or bool(cfg.gemini_api_key.strip())
+            or bool(ai_override and (ai_override.reasoning_api_key or ai_override.api_key))
+        )
+    else:
+        has_key = False
+
+    if cfg is not None and has_key:
         try:
             (
                 audited_model,
@@ -798,11 +1213,17 @@ def process_clarification_round(
                 raw_ambiguities=remaining_ambiguities,
                 clarification_history=new_history,
                 settings=cfg,
+                ai_override=ai_override,
             )
             updated_model = audited_model
             logs.extend(reason_logs)
         except AppError as exc:
-            if exc.error_code in {"GEMINI_API_KEY_INVALID", "GEMINI_MODEL_NOT_FOUND"}:
+            if exc.error_code in {
+                "GEMINI_API_KEY_INVALID",
+                "GEMINI_MODEL_NOT_FOUND",
+                "BYOK_API_KEY_MISSING",
+                "BYOK_API_KEY_INVALID",
+            }:
                 raise
             logs.append(f"Clarification reasoning fallback ({exc.error_code}).")
             next_questions, warnings = build_questions_from_model(
@@ -831,6 +1252,132 @@ def process_clarification_round(
         warnings=warnings,
         logs=logs,
     )
+
+
+def test_ai_connection(
+    *,
+    ai_override: AIRuntimeOverride | None,
+    settings: Settings,
+) -> AITestResponse:
+    """Verify local Ollama models (e.g. qwen2.5vl:7b / qwen3:8b) or BYOK cloud API keys."""
+    start = time.perf_counter()
+    v_provider, v_model = _resolve_provider_and_model(
+        role="vision", settings=settings, ai_override=ai_override
+    )
+    r_provider, r_model = _resolve_provider_and_model(
+        role="reasoning", settings=settings, ai_override=ai_override
+    )
+
+    if v_provider == "ollama" or r_provider == "ollama":
+        base_url = _validate_ai_endpoint_url(
+            (ai_override.ollama_base_url if ai_override else None) or settings.ollama_base_url,
+            settings=settings,
+        )
+        try:
+            with httpx.Client(timeout=min(settings.ollama_timeout_seconds, 10)) as client:
+                resp = client.get(f"{base_url}/api/tags")
+            resp.raise_for_status()
+            models_raw = resp.json().get("models") or []
+            available = [
+                str(m.get("name", "")).strip()
+                for m in models_raw
+                if isinstance(m, dict) and str(m.get("name", "")).strip()
+            ]
+            required = []
+            if v_provider == "ollama":
+                required.append(v_model)
+            if r_provider == "ollama" and r_model not in required:
+                required.append(r_model)
+
+            missing = [
+                req
+                for req in required
+                if not any(avail == req or avail.startswith(f"{req}:") for avail in available)
+            ]
+            elapsed = round((time.perf_counter() - start) * 1000)
+            if missing:
+                return AITestResponse(
+                    status="failed",
+                    provider="ollama",
+                    vision_model=v_model,
+                    reasoning_model=r_model,
+                    available_models=available,
+                    missing_models=missing,
+                    latency_ms=elapsed,
+                    message=f"Ollama is reachable at {base_url}, but missing model(s): {', '.join(missing)}. Run: ollama pull {' && ollama pull '.join(missing)}",
+                )
+            return AITestResponse(
+                status="connected",
+                provider="ollama",
+                vision_model=v_model,
+                reasoning_model=r_model,
+                available_models=available,
+                missing_models=[],
+                latency_ms=elapsed,
+                message=f"Connected to Ollama at {base_url}. Required model(s) ready ({', '.join(required)}).",
+            )
+        except Exception as exc:
+            elapsed = round((time.perf_counter() - start) * 1000)
+            return AITestResponse(
+                status="failed",
+                provider="ollama",
+                vision_model=v_model,
+                reasoning_model=r_model,
+                latency_ms=elapsed,
+                message=f"Could not reach Ollama at {base_url} ({type(exc).__name__}). Start Ollama and verify the URL.",
+            )
+
+    # Cloud BYOK or server-configured provider test
+    test_key = ai_override.api_key if ai_override else None
+    try:
+        if v_provider == "gemini":
+            _call_gemini_generate_content(
+                model=v_model,
+                parts=[{"text": 'Return {"ok":true}'}],
+                system_instruction="Return valid JSON.",
+                settings=settings,
+                api_key_override=test_key,
+            )
+        elif v_provider == "anthropic":
+            _call_anthropic_messages(
+                model=v_model,
+                prompt_text='Return {"ok":true}',
+                system_instruction="Return valid JSON only.",
+                image_b64=None,
+                mime_type="image/png",
+                api_key=test_key,
+                settings=settings,
+            )
+        elif v_provider == "openai":
+            _call_openai_compatible_chat(
+                model=v_model,
+                prompt_text='Return {"ok":true}',
+                system_instruction="Return valid JSON only.",
+                image_b64=None,
+                mime_type="image/png",
+                api_key=test_key,
+                base_url=ai_override.openai_base_url if ai_override else None,
+                settings=settings,
+            )
+        elapsed = round((time.perf_counter() - start) * 1000)
+        return AITestResponse(
+            status="connected",
+            provider=v_provider,
+            vision_model=v_model,
+            reasoning_model=r_model,
+            latency_ms=elapsed,
+            message=f"{v_provider.title()} API verified ({v_model} · {elapsed}ms).",
+        )
+    except AppError as exc:
+        elapsed = round((time.perf_counter() - start) * 1000)
+        return AITestResponse(
+            status="failed",
+            provider=v_provider,
+            vision_model=v_model,
+            reasoning_model=r_model,
+            latency_ms=elapsed,
+            message=exc.message,
+        )
 
 
 def trigger_n8n_signed_workflow(

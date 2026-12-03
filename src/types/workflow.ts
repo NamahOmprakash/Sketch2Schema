@@ -115,6 +115,23 @@ export type SchemasResponse = {
   schemas: string[];
 };
 
+export type AIProviderKind = 'gemini' | 'anthropic' | 'openai' | 'ollama';
+
+export type AIConfigMode = 'server' | 'local_ollama' | 'byok';
+
+export type AIModelConfig = {
+  mode: AIConfigMode;
+  vision_provider: AIProviderKind;
+  vision_model: string;
+  reasoning_provider: AIProviderKind;
+  reasoning_model: string;
+  ollama_base_url: string;
+  openai_base_url?: string;
+  api_key?: string;
+  reasoning_api_key?: string;
+  persist_in_session?: boolean;
+};
+
 export type UploadRequest = {
   file: File;
   mode: WorkflowMode;
@@ -125,6 +142,7 @@ export type UploadRequest = {
   create_db_user?: boolean;
   db_username?: string;
   db_password?: string;
+  ai_config?: AIModelConfig;
 };
 
 export type PipelineStageId =

@@ -1,6 +1,6 @@
-import { Check, Clock, Database, RotateCcw, Sparkles, User } from 'lucide-react';
+import { Check, Clock, Cpu, Database, RotateCcw, Sparkles, User } from 'lucide-react';
 import type { AuthUser, BackendHealthAI } from '../types/saas';
-import type { WizardStep } from '../types/workflow';
+import type { AIModelConfig, WizardStep } from '../types/workflow';
 
 type TopHeaderProps = {
   currentStep: WizardStep;
@@ -11,6 +11,8 @@ type TopHeaderProps = {
   isLiveBackend?: boolean;
   user?: AuthUser | null;
   aiInfo?: BackendHealthAI;
+  aiConfig?: AIModelConfig;
+  onOpenAIModal?: () => void;
   onOpenAuth?: () => void;
   onOpenConnections?: () => void;
   onOpenHistory?: () => void;
@@ -33,10 +35,21 @@ export function TopHeader({
   isLiveBackend = false,
   user = null,
   aiInfo,
+  aiConfig,
+  onOpenAIModal,
   onOpenAuth,
   onOpenConnections,
   onOpenHistory,
 }: TopHeaderProps) {
+  const aiButtonLabel = (() => {
+    if (aiConfig?.mode === 'local_ollama') return 'Qwen Local';
+    if (aiConfig?.mode === 'byok') {
+      const p = aiConfig.vision_provider;
+      return p === 'anthropic' ? 'BYOK Claude' : p === 'openai' ? 'BYOK OpenAI' : 'BYOK Gemini';
+    }
+    if (!isLiveBackend) return 'AI Engine';
+    return aiInfo?.vision_provider === 'gemini' ? 'Gemini' : 'Ollama';
+  })();
   return (
     <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#080A0C]/95">
       <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3.5 sm:px-6 lg:px-8">
@@ -114,20 +127,24 @@ export function TopHeader({
 
         {/* Zone 3: Workspace Controls & Single Contextual Action */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenAIModal && (
+            <button
+              type="button"
+              onClick={onOpenAIModal}
+              title="Configure Local Qwen (Ollama) or BYOK Cloud API Keys"
+              className="inline-flex items-center gap-1 rounded-[2px] border border-[#78E3F5]/35 bg-[#78E3F5]/10 px-2 py-1 font-mono text-[10px] font-medium uppercase tracking-wider text-[#78E3F5] hover:bg-[#78E3F5]/20 transition-colors"
+            >
+              {aiConfig?.mode === 'local_ollama' ? (
+                <Cpu className="h-3 w-3" />
+              ) : (
+                <Sparkles className="h-3 w-3" />
+              )}
+              <span>{aiButtonLabel}</span>
+            </button>
+          )}
+
           {isLiveBackend && (
             <>
-              <span
-                title={
-                  aiInfo
-                    ? `${aiInfo.vision_provider}: ${aiInfo.vision_model}`
-                    : 'Live backend'
-                }
-                className="hidden xl:inline-flex items-center gap-1 rounded-[2px] border border-[#78E3F5]/30 bg-[#78E3F5]/10 px-2 py-1 font-mono text-[10px] font-medium uppercase tracking-wider text-[#78E3F5]"
-              >
-                <Sparkles className="h-3 w-3" />
-                <span>{aiInfo?.vision_provider === 'gemini' ? 'Gemini' : 'Ollama'}</span>
-              </span>
-
               {user && onOpenConnections && (
                 <button
                   type="button"

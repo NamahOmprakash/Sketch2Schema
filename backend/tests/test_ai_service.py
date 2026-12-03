@@ -336,3 +336,104 @@ def test_ollama_provider_routes_vision_and_reasoning_without_gemini(
     assert clarified.er_model.relationships[0].cardinality == "M:N"
 
 
+def test_byok_anthropic_and_openai_overrides_and_ollama_tags_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=None, response=self)  # type: ignore[arg-type]
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _Client:
+        def __init__(self, timeout: float) -> None:
+            self.timeout = timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str):
+            calls.append({"method": "GET", "url": url})
+            return _Resp(
+                200,
+                {"models": [{"name": "qwen2.5vl:7b"}, {"name": "qwen3:8b"}]},
+            )
+
+        def post(self, url: str, headers: dict | None = None, json: dict | None = None):
+            calls.append({"method": "POST", "url": url, "headers": headers or {}, "json": json or {}})
+            if "anthropic.com" in url:
+                return _Resp(
+                    200,
+                    {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": '{"confidence":0.95,"entities":[{"name":"USER","attributes":[{"name":"user_id","type":"INTEGER","primary_key":true}]}],"relationships":[],"ambiguities":[]}',
+                            }
+                        ]
+                    },
+                )
+            return _Resp(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"er_model":{"entities":[{"name":"USER","attributes":[{"name":"user_id","type":"INTEGER","primary_key":true}]}],"relationships":[]},"pending_questions":[],"warnings":[]}'
+                            }
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr(httpx, "Client", _Client)
+    cfg = Settings(ai_provider="gemini", gemini_api_key="")
+
+    # 1. Mixed BYOK: Anthropic Claude Vision + OpenAI Reasoning
+    res = ai_service.extract_er_from_diagram(
+        image_bytes=b"png-bytes",
+        mime_type="image/png",
+        settings=cfg,
+        ai_override=ai_service.AIRuntimeOverride(
+            vision_provider="anthropic",
+            vision_model="claude-sonnet-4-5",
+            reasoning_provider="openai",
+            reasoning_model="gpt-4.1-mini",
+            api_key="sk-ant-test",
+            reasoning_api_key="sk-openai-test",
+        ),
+    )
+    assert res.source_provider == "anthropic:claude-sonnet-4-5->openai:gpt-4.1-mini"
+    assert res.status == "ready_for_preview"
+    assert calls[0]["headers"]["x-api-key"] == "sk-ant-test"
+    assert calls[1]["headers"]["Authorization"] == "Bearer sk-openai-test"
+
+    # 2. Local Ollama /api/tags test for qwen2.5vl:7b and qwen3:8b
+    ollama_test = ai_service.test_ai_connection(
+        ai_override=ai_service.AIRuntimeOverride(
+            vision_provider="ollama",
+            vision_model="qwen2.5vl:7b",
+            reasoning_provider="ollama",
+            reasoning_model="qwen3:8b",
+            ollama_base_url="http://localhost:11434",
+        ),
+        settings=cfg,
+    )
+    assert ollama_test.status == "connected"
+    assert "qwen2.5vl:7b" in ollama_test.available_models
+    assert ollama_test.missing_models == []
+
+
+

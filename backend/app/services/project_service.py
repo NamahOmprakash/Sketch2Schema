@@ -51,6 +51,7 @@ from app.models.project_models import (
     SqlPreviewSummary,
 )
 from app.services.ai_service import (
+    AIRuntimeOverride,
     ClarificationHistoryItem,
     ClarificationQuestion,
     extract_er_from_diagram,
@@ -604,6 +605,7 @@ async def analyze_project_diagram(
     mode: str | None = None,
     target_schema: str | None = None,
     connection_id: str | None = None,
+    ai_override: AIRuntimeOverride | None = None,
     ip_address: str | None = None,
     settings: Settings | None = None,
 ) -> ProjectDetailResponse:
@@ -657,6 +659,7 @@ async def analyze_project_diagram(
         image_bytes=image_bytes,
         mime_type=mime_type,
         settings=cfg,
+        ai_override=ai_override,
     )
     _save_er_state(
         db,
@@ -699,6 +702,7 @@ def submit_project_clarifications(
     user: User,
     project_id: str,
     answers: dict[str, str],
+    ai_override: AIRuntimeOverride | None = None,
     ip_address: str | None = None,
     settings: Settings | None = None,
 ) -> ProjectDetailResponse:
@@ -724,6 +728,7 @@ def submit_project_clarifications(
         raw_ambiguities=ambiguities,
         source_provider=state.source_provider,
         settings=cfg,
+        ai_override=ai_override,
     )
     _save_er_state(
         db,

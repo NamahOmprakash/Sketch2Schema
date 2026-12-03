@@ -104,8 +104,17 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_security_defaults(self) -> "Settings":
+        db_url = self.database_url.strip()
+        if db_url.startswith("postgres://"):
+            self.database_url = "postgresql+psycopg://" + db_url[len("postgres://") :]
+        elif db_url.startswith("postgresql://"):
+            self.database_url = "postgresql+psycopg://" + db_url[len("postgresql://") :]
+
         if not self.encryption_master_key.strip() and self.app_encryption_key.strip():
             self.encryption_master_key = self.app_encryption_key.strip()
+
+        if os.environ.get("VERCEL") and self.upload_storage_dir == "./storage/diagrams":
+            self.upload_storage_dir = "/tmp/sketch2schema/diagrams"
 
         env = self.app_env.strip().lower()
         is_prod = env == "production"

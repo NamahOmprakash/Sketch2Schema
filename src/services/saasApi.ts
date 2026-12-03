@@ -23,17 +23,26 @@ export const DEFAULT_AI_PROVIDER_INFO: BackendHealthAI = {
 
 let cachedHealthPromise: Promise<BackendHealth | null> | null = null;
 
-const RAW_API_BASE = ((import.meta as unknown as { env?: Record<string, string> }).env
-  ?.VITE_API_BASE_URL ?? 'http://localhost:8000'
-).replace(/\/+$/, '');
+const CONFIGURED_API_BASE = (
+  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL ?? ''
+)
+  .trim()
+  .replace(/\/+$/, '');
 
-function resolveLoopbackAlignedBase(rawBase: string): string {
-  if (typeof window === 'undefined') return rawBase;
+function resolveLoopbackAlignedBase(configuredBase: string): string {
+  if (typeof window === 'undefined') {
+    return configuredBase || 'http://localhost:8000';
+  }
+  const pageHost = window.location.hostname;
+  const isLocalHost = pageHost === 'localhost' || pageHost === '127.0.0.1';
+  if (!configuredBase) {
+    // On Vercel Services or any non-local host, use same-origin relative paths (/api/*, /health).
+    return isLocalHost ? `http://${pageHost}:8000` : '';
+  }
   try {
-    const parsed = new URL(rawBase);
-    const pageHost = window.location.hostname;
+    const parsed = new URL(configuredBase);
     if (
-      (pageHost === 'localhost' || pageHost === '127.0.0.1') &&
+      isLocalHost &&
       (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
       parsed.hostname !== pageHost
     ) {
@@ -41,12 +50,12 @@ function resolveLoopbackAlignedBase(rawBase: string): string {
       return parsed.toString().replace(/\/+$/, '');
     }
   } catch {
-    // Keep raw base if relative or non-standard URL
+    // Keep configured base if relative or non-standard URL
   }
-  return rawBase;
+  return configuredBase;
 }
 
-const API_BASE = resolveLoopbackAlignedBase(RAW_API_BASE);
+const API_BASE = resolveLoopbackAlignedBase(CONFIGURED_API_BASE);
 
 let inMemoryCsrfToken = '';
 let refreshPromise: Promise<boolean> | null = null;
@@ -375,6 +384,7 @@ export async function analyzeProjectDiagram(
     mode?: string;
     target_schema?: string;
     connection_id?: string | null;
+    ai_config?: Record<string, unknown> | null;
   },
 ): Promise<ProjectDetailData> {
   const form = new FormData();
@@ -382,6 +392,7 @@ export async function analyzeProjectDiagram(
   if (payload.mode) form.append('mode', payload.mode);
   if (payload.target_schema) form.append('target_schema', payload.target_schema);
   if (payload.connection_id) form.append('connection_id', payload.connection_id);
+  if (payload.ai_config) form.append('ai_config', JSON.stringify(payload.ai_config));
   return apiFetch<ProjectDetailData>(`/api/projects/${encodeURIComponent(id)}/analyze`, {
     method: 'POST',
     body: form,
@@ -391,10 +402,31 @@ export async function analyzeProjectDiagram(
 export async function submitProjectClarifications(
   id: string,
   answers: Record<string, string>,
+  ai_config?: Record<string, unknown> | null,
 ): Promise<ProjectDetailData> {
   return apiFetch<ProjectDetailData>(`/api/projects/${encodeURIComponent(id)}/clarifications`, {
     method: 'POST',
-    body: JSON.stringify({ answers }),
+    body: JSON.stringify(ai_config ? { answers, ai_config } : { answers }),
+  });
+}
+
+export interface AITestResult {
+  status: 'connected' | 'failed';
+  provider: string;
+  vision_model: string;
+  reasoning_model: string;
+  available_models: string[];
+  missing_models: string[];
+  latency_ms?: number | null;
+  message: string;
+}
+
+export async function testAIConnection(
+  payload: Record<string, unknown>,
+): Promise<AITestResult> {
+  return apiFetch<AITestResult>('/api/ai/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

@@ -171,6 +171,7 @@ class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
     service: str
     database: Literal["connected", "unavailable"]
+    ai_key_configured: bool = False
     ai: AIProviderInfo | None = None
 
 

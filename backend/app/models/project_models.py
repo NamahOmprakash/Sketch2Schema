@@ -12,7 +12,7 @@ from app.models.database_models import (
     PreviewTableSummary,
 )
 from app.models.er_model import ERModelInput
-from app.services.ai_service import ClarificationHistoryItem, ClarificationQuestion
+from app.services.ai_service import AIRuntimeOverride, ClarificationHistoryItem, ClarificationQuestion
 
 
 class ProjectCreateRequest(BaseModel):
@@ -63,6 +63,7 @@ class ProjectUpdateRequest(BaseModel):
 
 class ClarificationSubmitRequest(BaseModel):
     answers: dict[str, str] = Field(default_factory=dict)
+    ai_config: AIRuntimeOverride | None = None
 
 
 class ProjectERModelUpdateRequest(BaseModel):

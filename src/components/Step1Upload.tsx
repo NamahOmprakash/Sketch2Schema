@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Cpu,
   Database,
   Eye,
   EyeOff,
@@ -21,7 +22,7 @@ import {
 import { SAMPLE_DIAGRAMS, type SampleDiagram } from '../data/sampleDiagrams';
 import { listSchemas } from '../services/api';
 import type { DatabaseConnectionSummary } from '../types/saas';
-import type { WorkflowMode } from '../types/workflow';
+import type { AIModelConfig, WorkflowMode } from '../types/workflow';
 import {
   formatFileSize,
   generateStrongPassword,
@@ -53,6 +54,10 @@ type Step1UploadProps = {
   selectedConnectionId?: string;
   onSelectConnectionId?: (id: string) => void;
   onOpenConnections?: () => void;
+  aiConfig?: AIModelConfig;
+  serverAiLabel?: string;
+  needsUserAiKey?: boolean;
+  onOpenAIModal?: () => void;
   onSubmit: () => void;
 };
 
@@ -80,6 +85,10 @@ export function Step1Upload({
   selectedConnectionId = '',
   onSelectConnectionId,
   onOpenConnections,
+  aiConfig,
+  serverAiLabel,
+  needsUserAiKey = false,
+  onOpenAIModal,
   onSubmit,
 }: Step1UploadProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -495,6 +504,57 @@ export function Step1Upload({
                 : 'Compares your sketch against an existing PostgreSQL schema to emit migration DDL.'}
             </p>
           </div>
+
+          {/* AI Engine Quick Selector (Local Qwen / BYOK / Server Default) */}
+          {onOpenAIModal && (
+            <div
+              className={`space-y-2 rounded-[2px] border px-3 py-2.5 ${
+                needsUserAiKey
+                  ? 'border-amber-500/40 bg-amber-500/10'
+                  : 'border-white/[0.08] bg-[#0A0D10]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Cpu
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      needsUserAiKey ? 'text-amber-300' : 'text-[#78E3F5]'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <p className="font-mono text-[10px] uppercase tracking-wider text-[#8896A0]">
+                      AI Engine
+                    </p>
+                    <p className="font-mono text-xs text-[#E9EEEF] truncate">
+                      {aiConfig?.mode === 'local_ollama'
+                        ? `Local · ${aiConfig.vision_model} + ${aiConfig.reasoning_model}`
+                        : aiConfig?.mode === 'byok'
+                        ? `BYOK (${aiConfig.vision_provider}) · ${aiConfig.vision_model}`
+                        : needsUserAiKey
+                        ? 'Your API Key or Local Endpoint Required'
+                        : serverAiLabel || 'Server Default'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenAIModal}
+                  className={`rounded-[2px] px-2.5 py-1 font-mono text-[11px] shrink-0 ${
+                    needsUserAiKey
+                      ? 'bg-[#78E3F5] text-[#080A0C] font-semibold hover:bg-[#9BEBF8]'
+                      : 'border border-white/[0.14] bg-[#0D1115] text-[#78E3F5] hover:border-[#78E3F5]/60'
+                  }`}
+                >
+                  {needsUserAiKey ? 'Add Key / Local' : 'Local / BYOK'}
+                </button>
+              </div>
+              {needsUserAiKey && (
+                <p className="text-[11px] leading-snug text-amber-200/90">
+                  Add your own Gemini / Claude / OpenAI key or connect your local Ollama endpoint to analyze diagrams.
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Saved Target Connection Selector (Live Backend when signed in) */}
           {isLiveBackend && isAuthenticated && (

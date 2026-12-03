@@ -241,5 +241,6 @@ export interface BackendHealth {
   status: 'ok' | 'degraded';
   service: string;
   database: 'connected' | 'unavailable';
+  ai_key_configured?: boolean;
   ai?: BackendHealthAI | null;
 }
